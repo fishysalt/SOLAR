@@ -406,12 +406,12 @@ if __name__ in {"__main__", "__mp_main__"}:
     print("=" * 50)
     print("🔧 SOLAR_MA Engineer UI (NiceGUI)")
     print("=" * 50)
-    print("🖥️  UI 地址: http://localhost:7863")
+    print("🖥️  UI 地址: http://localhost:7963")
     print("=" * 50)
 
     ui.run(
         host="0.0.0.0",
-        port=7863,
+        port=7963,
         title="SOLAR_MA Engineer",
         favicon="🔧",
         dark=False,

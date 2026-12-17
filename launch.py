@@ -178,7 +178,7 @@ def print_summary(processes):
 
 def main():
     parser = argparse.ArgumentParser(description="SOLAR_MA 启动脚本")
-    parser.add_argument("--all", action="store_true", help="启动所有Agent（Conductor + Creator + Scavenger + Engineer）")
+    parser.add_argument("--all", action="store_true", help="启动所有Agent（Conductor + Creator + Scavenger + Engineer + Judge）")
     parser.add_argument("--conductor", action="store_true", help="仅启动 Conductor")
     parser.add_argument("--creator", action="store_true", help="仅启动 Creator")
     parser.add_argument("--scavenger", action="store_true", help="仅启动 Scavenger")

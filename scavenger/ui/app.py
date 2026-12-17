@@ -398,8 +398,8 @@ def is_port_in_use(port: int) -> bool:
 def start_api():
     """在后台线程启动 FastAPI（使用注入的 scavenger 实例）"""
     # 检查端口是否被占用
-    if is_port_in_use(7861):
-        print(f"⚠️ 端口 7861 已被占用，跳过 API 启动")
+    if is_port_in_use(7862):
+        print(f"⚠️ 端口 7862 已被占用，跳过 API 启动")
         return
     
     import uvicorn
@@ -411,7 +411,7 @@ def start_api():
     uvicorn.run(
         app,
         host="0.0.0.0",
-        port=7861,
+        port=7862,
         log_level="warning",
         reload=False  # 禁用 reload，避免重复加载
     )
@@ -521,8 +521,8 @@ if __name__ in {"__main__", "__mp_main__"}:
     print("=" * 50)
     print("✨ SOLAR_MA scavenger (API + UI 同进程)")
     print("=" * 50)
-    print("📡 API: http://localhost:7861  (供 Conductor 调用)")
-    print("🖥️  UI:  http://localhost:7961  (用户界面)")
+    print("📡 API: http://localhost:7862  (供 Conductor 调用)")
+    print("🖥️  UI:  http://localhost:7962  (用户界面)")
     print("=" * 50)
     print("💡 按 Ctrl+C 停止")
     print("=" * 50)
@@ -534,15 +534,15 @@ if __name__ in {"__main__", "__mp_main__"}:
     # 等待一下让 API 启动
     time.sleep(1)
     
-    if not is_port_in_use(7861):
-        print("✅ FastAPI 已在后台启动 (端口 7861)")
+    if not is_port_in_use(7862):
+        print("✅ FastAPI 已在后台启动 (端口 7862)")
     else:
-        print("⚠️ FastAPI 启动失败，端口 7861 已被占用")
+        print("⚠️ FastAPI 启动失败，端口 7862 已被占用")
 
     # ========== 启动 NiceGUI UI（主线程） ==========
     ui.run(
         host="0.0.0.0",
-        port=7961,
+        port=7962,
         title="SOLAR_MA scavenger",
         favicon="✨",
         dark=False,
