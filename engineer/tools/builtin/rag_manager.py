@@ -25,7 +25,14 @@ RAG_CATEGORIES = {
         "file": "mcp_tool.txt",
         "description": "MCP 工具调用记录",
         "max_records": 15
-    }
+    },
+    "error_fix": {"file": "error_fix.txt", "description": "错误诊断与修复经验", "max_records": 50},
+    "api_key_issues": {"file": "api_key_issues.txt", "description": "API Key/鉴权问题", "max_records": 20},
+    "tool_not_found": {"file": "tool_not_found.txt", "description": "工具不存在问题", "max_records": 30},
+    "tool_generation": {"file": "tool_generation.txt", "description": "工具生成/修复", "max_records": 30},
+    "mcp_config": {"file": "mcp_config.txt", "description": "MCP 配置问题", "max_records": 20},
+    "network_timeout": {"file": "network_timeout.txt", "description": "网络超时问题", "max_records": 20},
+    "general": {"file": "general.txt", "description": "通用经验", "max_records": 50},
 }
 
 
@@ -242,11 +249,8 @@ def classify_treatment(
     Returns:
         建议的分类名称 + 已有的分类列表
     """
-    from .rag_manager import RAG_CATEGORIES, list_rag_categories
-    
-    # 获取所有已有分类
-    categories_info = list_rag_categories()
-    
+    existing_categories = list(RAG_CATEGORIES.keys())
+
     # 基于关键词匹配建议分类
     suggested = "general"
     keyword_map = {
@@ -274,18 +278,17 @@ def classify_treatment(
             suggested = category
             break
     
-    # 检查建议的分类是否已存在
-    existing_categories = list(RAG_CATEGORIES.keys()) if hasattr(RAG_CATEGORIES, 'keys') else []
     if suggested in existing_categories:
         suggestion_note = f"建议使用已有分类: **{suggested}**"
     else:
         suggestion_note = f"建议创建新分类: **{suggested}**（当前不存在）"
+    cat_lines = "\n".join(f"- `{c}`" for c in existing_categories)
     
     return f"""
 ## RAG 分类建议
 
 ### 已有分类
-{self._format_categories(existing_categories) if existing_categories else "暂无分类"}
+{cat_lines}
 
 ### 分类建议
 {suggestion_note}
@@ -372,3 +375,17 @@ SEARCH_RAG_TOOL = {
     }
 }
 
+CLASSIFY_TREATMENT_TOOL = {
+    "name": "classify_treatment",
+    "description": "根据错误类型/消息/工具名，建议应记录的 RAG 分类。",
+    "func": classify_treatment,
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "error_type": {"type": "string", "description": "错误类型"},
+            "error_message": {"type": "string", "description": "错误消息"},
+            "tool_name": {"type": "string", "description": "出错工具名（可选）"}
+        },
+        "required": ["error_type", "error_message"]
+    }
+}

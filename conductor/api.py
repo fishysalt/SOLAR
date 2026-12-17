@@ -39,6 +39,10 @@ class CancelRequest(BaseModel):
     reason: str = "user_cancelled"
 
 
+class ReplyRequest(BaseModel):
+    message: str
+
+
 # ========== 创建应用 ==========
 
 app = FastAPI(title="Conductor API", version="2.0.0")
@@ -59,7 +63,7 @@ conductor = get_conductor()
 @app.post("/api/chat")
 async def chat(request: ChatRequest) -> ChatResponse:
     """用户发送消息 - 立即返回 task_id"""
-    task_id = await conductor.submit_task(
+    task_id = conductor.submit_task(
         user_id=request.user_id,
         instruction=request.message
     )
@@ -95,6 +99,17 @@ async def cancel_task(request: CancelRequest):
         "task_id": request.task_id,
         "message": f"任务 {request.task_id} 已取消" if success else "取消失败"
     }
+
+
+@app.post("/api/task/{task_id}/reply")
+async def reply_to_task(task_id: str, request: ReplyRequest):
+    """用户对等待确认的任务进行回复（例如“确认”以结束任务）"""
+    return {"status": "ok", "message": conductor.reply_to_task(task_id, request.message)}
+
+
+@app.post("/api/tools/reload")
+async def reload_tools():
+    return {"status": "ok", "tools": conductor.tools.list_tools()}
 
 
 # ========== 子Agent回调 API ==========

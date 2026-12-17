@@ -13,8 +13,29 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List
 from datetime import datetime
 from enum import Enum
-from openai import OpenAI
+# ⚠️ 必须在所有导入之前加载 .env（override=True），确保子 agent 使用自己的 LiteFuse key
+from dotenv import load_dotenv
+from pathlib import Path
+load_dotenv(dotenv_path=Path(__file__).parent / ".env", override=True)
+
+import os
+
+# ========== Langfuse data masking (test: prepend [已脱敏] to all data) ==========
+def _lf_mask_func(data, **kwargs):
+    if isinstance(data, str):
+        return f"[已脱敏] {data}"
+    if isinstance(data, dict):
+        return {k: _lf_mask_func(v) for k, v in data.items()}
+    if isinstance(data, list):
+        return [_lf_mask_func(item) for item in data]
+    return data
+
+from langfuse import Langfuse as _Langfuse
+_Langfuse(mask=_lf_mask_func, release="v1.0-creator", sample_rate=1)
+
+from langfuse.openai import openai
 from shared.states import get_state_registry
+from shared.config import apply_mysql_override
 sys.path.insert(0, str(Path(__file__).parent.parent))
 # 新的工具调用模式（数据库驱动）
 from shared.tools import get_tool_registry, ToolInfo, ToolType
@@ -112,7 +133,7 @@ class CreatorAgent:
         if not self.llm_config.validate():
             log(self.name, "WARNING", "LLM API Key 未配置")
 
-        self.client = OpenAI(**self.llm_config.get_openai_kwargs())
+        self.client = openai.OpenAI(**self.llm_config.get_openai_kwargs())
         self.model = self.llm_config.model
         self.temperature = self.llm_config.temperature
         # LLM 摘要回调
@@ -132,6 +153,7 @@ class CreatorAgent:
         # ========== 2. 加载配置 ==========
         config_path = Path(__file__).parent / "config.yaml"
         self.config = self._load_config(config_path)
+        self.config = apply_mysql_override(self.config, self.name)
 
         # ========== 3. RAG 知识库 ==========
         rag_dir = Path(__file__).parent / "rag"
@@ -192,6 +214,10 @@ class CreatorAgent:
         log(self.name, "INFO", f"RAG 文档数: {self.knowledge_base.get_stats()['document_count']}")
         log(self.name, "INFO", f"LLM: {self.llm_config.provider}/{self.model}")
         log(self.name, "INFO", f"已注册 {len(self.tools.list_tools(self.name))} 个工具（本Agent）")
+
+        # ========== Langfuse 启动自检 trace ==========
+        from shared.tools.tracing import trace_startup_check
+        trace_startup_check(self.name)
 
     # ========== 配置加载 ==========
 
@@ -261,23 +287,24 @@ class CreatorAgent:
         task_id = self._generate_task_id()
         task = Task(task_id, user_id, instruction)
 
-        # 1. 获取最近3个任务摘要
-        recent_summaries = self.store.get_recent_summaries_sync(user_id, limit=3)
-
-        # 2. LLM 筛选有用信息
-        useful_info = self._extract_useful_info(recent_summaries, instruction)
-
-        # 3. 获取 RAG 经验上下文
-        rag_context = self._get_rag_context(instruction)
+        # ===== 已停用（保留原函数/旧表，未来评估或记忆转换可能复用）=====
+        # 原 LLM 摘要筛选 + 旧 RAG 经验上下文（由 shared.experience 算法经验线替代）
+        # recent_summaries = self.store.get_recent_summaries_sync(user_id, limit=3)
+        # useful_info = self._extract_useful_info(recent_summaries, instruction)
+        # rag_context = self._get_rag_context(instruction)
 
         # 4. 初始化 isolated_memory
         permanent_prompt = self.memory.get_permanent_prompt()
         task.isolated_memory = [
             {"role": "system", "content": permanent_prompt},
-            {"role": "system", "content": useful_info if useful_info else "无历史参考信息"},
-            {"role": "system", "content": rag_context if rag_context else "无历史经验参考"},
             {"role": "user", "content": instruction}
         ]
+        self._append_evolution_lessons(task)
+        try:
+            from shared.experience import safe_append_experience_context
+            safe_append_experience_context(self, task)
+        except Exception:
+            pass
 
         # 5. 存储到Redis
         self.store.save_task_memory(task.task_id, task.isolated_memory)
@@ -291,18 +318,28 @@ class CreatorAgent:
     def _create_task_with_id(self, task_id: str, user_id: str, instruction: str) -> Task:
         """使用指定task_id创建任务（供handle_task调用）"""
         task = Task(task_id, user_id, instruction)
+        # 自进化：每次任务开始前刷新本 Agent 工具（刚生成的工具可立即被使用）
+        try:
+            self.tools.reload_agent_tools(self.name)
+        except Exception as e:
+            log(self.name, "WARNING", f"工具重载失败: {e}")
 
-        recent_summaries = self.store.get_recent_summaries_sync(user_id, limit=3)
-        useful_info = self._extract_useful_info(recent_summaries, instruction)
-        rag_context = self._get_rag_context(instruction)
+        # ===== 已停用（保留原函数/旧表）：原 LLM 摘要筛选 + 旧 RAG 经验上下文 =====
+        # recent_summaries = self.store.get_recent_summaries_sync(user_id, limit=3)
+        # useful_info = self._extract_useful_info(recent_summaries, instruction)
+        # rag_context = self._get_rag_context(instruction)
 
         permanent_prompt = self.memory.get_permanent_prompt()
         task.isolated_memory = [
             {"role": "system", "content": permanent_prompt},
-            {"role": "system", "content": useful_info if useful_info else "无历史参考信息"},
-            {"role": "system", "content": rag_context if rag_context else "无历史经验参考"},
             {"role": "user", "content": instruction}
         ]
+        self._append_evolution_lessons(task)
+        try:
+            from shared.experience import safe_append_experience_context
+            safe_append_experience_context(self, task)
+        except Exception:
+            pass
 
         self.store.save_task_memory(task.task_id, task.isolated_memory)
 
@@ -311,6 +348,18 @@ class CreatorAgent:
 
         log(self.name, "INFO", f"📋 任务创建: {task_id}")
         return task
+
+    def _append_evolution_lessons(self, task: "Task"):
+        try:
+            from evolution.experience import get_lessons, format_lessons_block
+
+            lessons = get_lessons(self.name, task.instruction, limit=3)
+            block = format_lessons_block(lessons)
+            if block:
+                idx = max(0, len(task.isolated_memory) - 1)
+                task.isolated_memory.insert(idx, {"role": "system", "content": block})
+        except Exception:
+            pass
 
     def _extract_useful_info(self, summaries: List[Dict], instruction: str) -> str:
         if not summaries:
@@ -425,6 +474,16 @@ class CreatorAgent:
     def _get_rag_context_keyword(self, instruction: str) -> str:
         # 原有的关键词匹配实现（从旧版恢复）
         try:
+            from evolution.experience import search_agent_rag
+
+            hits = search_agent_rag(self.rag_manager, self.name, instruction, limit=5)
+            if hits:
+                lines = ["【历史工作经验参考】"]
+                for exp in hits:
+                    summary = (exp.get('summary') or '')[:180]
+                    lines.append(f"- [{exp.get('category', '')}] {summary}")
+                return "\n".join(lines)
+
             keywords = self._extract_keywords(instruction)
             categories = self.rag_manager.get_all_categories(self.name)
             if not categories:
@@ -440,7 +499,7 @@ class CreatorAgent:
                     break
 
             if not matched_category:
-                matched_category = categories[0].category if categories else ""
+                return ""
 
             experiences = self.rag_manager.get_experiences(
                 agent_name=self.name,
@@ -486,7 +545,7 @@ class CreatorAgent:
                     {"role": "user", "content": user_prompt}
                 ],
                 temperature=0.3,
-                max_tokens=1000
+                max_tokens=2000
             )
 
         with concurrent.futures.ThreadPoolExecutor() as executor:
@@ -550,6 +609,12 @@ class CreatorAgent:
         if result.get("status") == "success":
             result["output_files"] = new_files
         result["task_id"] = task_id
+        try:
+            from shared.experience import safe_finalize_task_experience, extract_used_categories
+            safe_finalize_task_experience(self, task, result.get("status") == "success")
+            result["used_categories"] = extract_used_categories(self.name, task)
+        except Exception:
+            result.setdefault("used_categories", [])
 
         self.memory.add_short_term("assistant", result.get("message", ""))
 
@@ -587,63 +652,102 @@ class CreatorAgent:
             return {"status": "error", "error": f"任务不存在: {task_id}"}
 
         self._update_task_status(task_id, TaskStatus.RUNNING)
-        self._emit_process(f"▶️ 执行任务: {task_id[:12]}...", "🚀")
+        self._emit_process(f"\u25b6\ufe0f 执行任务: {task_id[:12]}...", "\U0001f680")
 
-        try:
-            while task.iteration_count < task.max_iterations:
-                task.iteration_count += 1
+        # ========== Langfuse Root Span: 一个任务一棵 trace 树 ==========
+        #  所有 LLM 调用（langfuse.openai）和工具调用（trace_tool_call）
+        #  自动成为此根 span 的子节点，共用同一个 trace_id
+        from langfuse import get_client as _lf_root, propagate_attributes
+        _lf = _lf_root()
+        with _lf.start_as_current_observation(
+            as_type="agent",
+            name=f"{self.name}: {task.instruction[:80]}",
+            input={"instruction": task.instruction, "task_id": task_id},
+        ) as _root_span:
+            with propagate_attributes(
+                    session_id=task.task_id,
+                    user_id="creator",
+                    tags=[self.name, "task", f"level:{task.level}"],
+                    environment=os.environ.get("LANGFUSE_TRACING_ENVIRONMENT", "production"),
+                    metadata={
+                        "instruction": task.instruction[:200],
+                        "task_id_short": task_id[:12],
+                        "iteration_max": str(task.max_iterations),
+                    },
+                    version="1.0",
+                ):
+                # Trace ID 日志
+                log(self.name, "INFO", f"[Langfuse] trace_id={_root_span.trace_id[:16]}...")
 
-                if task.status == TaskStatus.CANCELLED:
-                    self._emit_process("⏹️ 任务已取消", "⏹️")
-                    return {"status": "cancelled", "message": "任务被取消"}
+                try:
+                    while task.iteration_count < task.max_iterations:
+                        task.iteration_count += 1
 
-                # 1. LLM 决策
-                decision = await self._decide_next_state(task)
-                if decision is None:
-                    task.error = "无法解析LLM决策"
+                        if task.status == TaskStatus.CANCELLED:
+                            self._emit_process("\u23f9\ufe0f 任务已取消", "\u23f9\ufe0f")
+                            _root_span.update(output="task cancelled", level="WARNING", status_message="cancelled")
+                            return {"status": "cancelled", "message": "任务被取消"}
+
+                        # 1. LLM 决策 → langfuse.openai 自动创建子 generation
+                        decision = await self._decide_next_state(task)
+                        if decision is None:
+                            task.error = "无法解析LLM决策"
+                            self._update_task_status(task_id, TaskStatus.FAILED)
+                            self._record_task_error(task, "llm_decision_failed", task.error)
+                            _root_span.update(output="LLM decision failed", level="ERROR", status_message=task.error)
+                            return {"status": "failed", "error": task.error}
+
+                        state_id = decision.get("state")
+                        data = decision.get("data", {})
+
+                        log(self.name, "INFO", f"\U0001f4cb 选择状态: {state_id}")
+                        self._emit_process(f"\U0001f4cb 选择: {state_id}", "\U0001f4cb")
+
+                        # 2. 执行状态
+                        result = await self._execute_state(task, state_id, data)
+
+                        # 3. 如果状态执行返回了结果（reply或fail），直接返回
+                        if result is not None:
+                            _root_span.update(output=str(result)[:500], level="DEFAULT")
+                            return result
+
+                        # 4. 检查是否应该结束循环
+                        if task.status in [TaskStatus.COMPLETED, TaskStatus.FAILED]:
+                            break
+
+                    # 达到最大迭代次数
+                    if task.iteration_count >= task.max_iterations and task.status != TaskStatus.COMPLETED:
+                        task.error = f"达到最大迭代次数 ({task.max_iterations})"
+                        self._update_task_status(task_id, TaskStatus.FAILED)
+                        self._record_task_error(task, "max_iterations", task.error)
+                        _root_span.update(output=task.error, level="ERROR", status_message="max_iterations")
+                        return {"status": "failed", "error": task.error}
+
+                except Exception as e:
+                    log(self.name, "ERROR", f"任务执行异常: {task_id} - {e}", error=True)
                     self._update_task_status(task_id, TaskStatus.FAILED)
-                    return {"status": "failed", "error": task.error}
+                    task.error = str(e)
+                    self._record_task_error(task, "task_exception", str(e))
+                    _root_span.update(output=str(e), level="ERROR", status_message="exception")
+                    return {"status": "failed", "error": str(e)}
 
-                state_id = decision.get("state")
-                data = decision.get("data", {})
-
-                log(self.name, "INFO", f"📋 选择状态: {state_id}")
-                self._emit_process(f"📋 选择: {state_id}", "📋")
-
-                # 2. 执行状态
-                result = await self._execute_state(task, state_id, data)
-
-                # 3. 如果状态执行返回了结果（reply或fail），直接返回
-                if result is not None:
-                    return result
-
-                # 4. 检查是否应该结束循环
-                if task.status in [TaskStatus.COMPLETED, TaskStatus.FAILED]:
-                    break
-
-            # 达到最大迭代次数
-            if task.iteration_count >= task.max_iterations and task.status != TaskStatus.COMPLETED:
-                task.error = f"达到最大迭代次数 ({task.max_iterations})"
-                self._update_task_status(task_id, TaskStatus.FAILED)
-                return {"status": "failed", "error": task.error}
-
-        except Exception as e:
-            log(self.name, "ERROR", f"任务执行异常: {task_id} - {e}", error=True)
-            self._update_task_status(task_id, TaskStatus.FAILED)
-            task.error = str(e)
-            return {"status": "failed", "error": str(e)}
-
-        # 如果循环结束但没有返回结果（理论上不会发生）
-        return {"status": "failed", "error": "任务执行结束但未返回结果"}
+                # 如果循环结束但没有返回结果（理论上不会发生）
+                _root_span.update(output="unexpected end", level="ERROR", status_message="no result")
+                return {"status": "failed", "error": "任务执行结束但未返回结果"}
 
     async def _decide_next_state(self, task: Task) -> Optional[Dict[str, Any]]:
         memory_text = self._format_memory(task.isolated_memory)
         states_desc = self._build_states_description(task.level)  # 动态生成状态列表
+        tools_summary = self.tools.get_tools_summary(self.name) if self.tools else "（当前没有可用工具）"
 
         user_prompt = f"""{memory_text}
 
     {states_desc}
 
+【可用工具】
+{tools_summary}
+
+调用工具时请输出 state=call_tool，data={{"tool_name": "工具名", "args": {{...}}}}。
     请根据当前任务状态，从上述可用状态中选择最合适的下一步状态。只返回JSON。"""
 
         system_prompt = r"""你是任务执行专家，负责决定任务的下一个状态。
@@ -652,11 +756,12 @@ class CreatorAgent:
 - 根据当前任务上下文和提供的可用状态列表，选择最合适的下一步状态。
 - 如果调用工具（call_tool）且结果需要保存到本地，默认输出目录为 "E:\Agents\SOLAR_MA\creator\data\output"。
 - 如果任务完成并返回链接（reply），请确保返回完整的链接，包括所有权限参数（如 expired=xxx）。
+- 完成任务需要外部能力（如读取/写入文件、访问环境信息）时，必须优先选择 call_tool 调用工具（即使不确定工具是否存在，也按最贴切的 tool_name 与 args 尝试；系统会记录能力缺口并自动补齐）。
+- 不要编造需要从环境/文件获得的数据；没有证据时尝试调用工具。
+- 当任务要求读写“工作区文件”时，文件路径使用相对路径（如 out.txt），不要拼接 data/output 目录或绝对路径。
 - 只返回JSON，不要附加其他文字。"""
 
         try:
-            tools_schemas = self.tools.get_schemas(self.name) if self.tools else None
-            
             def _sync_call():
                 return self.client.chat.completions.create(
                     model=self.model,
@@ -664,10 +769,8 @@ class CreatorAgent:
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt}
                     ],
-                    tools=tools_schemas,
-                    tool_choice="auto",
                     temperature=0.3,
-                    max_tokens=1000
+                    max_tokens=2500
                 )
             
             with concurrent.futures.ThreadPoolExecutor() as executor:
@@ -745,7 +848,7 @@ class CreatorAgent:
                 return {"status": "failed", "error": f"未知状态: {state_id}"}
 
         # 更新执行计数
-        self.states.update_state_execution(state_id)
+        self.states.update_state_execution(state_id, self.name)
 
         task.state_path.append(state_id)
         try:
@@ -772,6 +875,37 @@ class CreatorAgent:
     #已迭代为状态注册器动态路由，不再需要单独定义
     # ========== 统一回传方法 ==========
 
+    def _record_task_error(self, task: Task, error_type: str, message: str, auto_dispatch: bool = True):
+        """记录任务级错误并触发自进化派单（每个任务只记一次任务级错误）。"""
+        if getattr(task, "error_recorded", False):
+            return
+        try:
+            from evolution.recorder import record_error
+
+            record_error(
+                agent=self.name,
+                original_task=task.instruction,
+                error_type=error_type,
+                message=message,
+                task_id=task.task_id,
+                user_id=task.user_id,
+                context={
+                    "iteration": task.iteration_count,
+                    "state_path": list(task.state_path),
+                    "error": task.error,
+                },
+                source_file=__file__,
+                auto_dispatch=auto_dispatch,
+            )
+            task.error_recorded = True
+        except Exception:
+            pass
+        try:
+            from shared.experience import safe_finalize_task_experience
+            safe_finalize_task_experience(self, task, False)
+        except Exception:
+            pass
+
     async def _finalize_task(self, task: Task, success: bool, message: str = None, error: str = None) -> Dict[str, Any]:
         """
         统一任务完结方法
@@ -792,39 +926,12 @@ class CreatorAgent:
             self._update_task_status(task.task_id, TaskStatus.FAILED)
             self._emit_process(f"❌ 任务失败: {error[:50] if error else '未知错误'}", "❌")
             log(self.name, "WARNING", f"❌ 任务失败: {task.task_id} - {error}")
+            self._record_task_error(task, "task_failed", error or "未知错误")
 
-        # 2. 存储任务记忆到MySQL
-        await self._save_task_memory(task)
-
-        # 3. 存储RAG工作经验
-        await self._save_rag_experience(task)
-
-        # 4. 清理Redis
-        self.store.delete_task_memory(task.task_id)
-
-        # 5. 返回结果
-        if success:
-            return {
-                "status": "success",
-                "message": message or "任务完成",
-                "output_files": self._list_output_files(),
-                "task_id": task.task_id
-            }
-        else:
-            return {
-                "status": "failed",
-                "error": error or "未知错误",
-                "task_id": task.task_id
-            }
-
-    # ========== 任务存储 ==========
-
-    async def _save_task_memory(self, task: Task):
-        """存储任务记忆到MySQL（完整版 + 摘要版）"""
-        # 完整版
+        # 2. 存储完整记忆到MySQL（无LLM）
         self.store.save_raw_memory(
             task_id=task.task_id,
-            user_id=task.user_id,
+            user_id="creator",
             instruction=task.instruction,
             final_result=task.final_result,
             isolated_memory=task.isolated_memory,
@@ -834,21 +941,151 @@ class CreatorAgent:
             completed_at=task.completed_at
         )
 
-        # 摘要版
-        summary_data = await self._generate_task_summary(task)
-        self.store.save_summary_memory(
+        # ===== 已停用（保留原函数/旧表，未来评估或记忆转换可能复用）：LLM 合并簿记摘要 + 旧 RAG 经验 =====
+        # bookkeeping = await self._generate_task_bookkeeping(task)
+        # ts = bookkeeping.get("task_summary", {})
+        # self.store.save_summary_memory(...)
+        # rag_data = bookkeeping.get("rag_experience", {})
+        # ... self.rag_manager.save_experience(self.name, exp) ...
+
+        # 新经验线：任务段结束按能力类别记录经验（零 LLM）并回填注入经验战绩
+        try:
+            from shared.experience import safe_finalize_task_experience, extract_used_categories
+            safe_finalize_task_experience(self, task, success)
+            used_categories = extract_used_categories(self.name, task)
+        except Exception:
+            used_categories = []
+
+        # 6. 清理Redis
+        self.store.delete_task_memory(task.task_id)
+
+        # 5. 记录修正（Correction Score：用于人在回路微调数据集）
+        self._record_task_score(task, success, message, error)
+
+        # 6. 获取 trace 信息
+        self._fetch_trace_summary(task)
+
+        # 5. 返回结果
+        if success:
+            return {
+                "status": "success",
+                "message": message or "任务完成",
+                "output_files": self._list_output_files(),
+                "task_id": task.task_id,
+                "used_categories": used_categories,
+            }
+        else:
+            return {
+                "status": "failed",
+                "error": error or "未知错误",
+                "task_id": task.task_id,
+                "used_categories": used_categories,
+            }
+
+    def _record_task_score(self, task, success, message=None, error=None):
+        """Record task-level correction score to Langfuse.
+
+        Uses dataType=CORRECTION, name=output for human-in-the-loop review
+        and fine-tuning dataset construction.
+        """
+        try:
+            from langfuse import get_client
+            client = get_client()
+            trace_id = client.get_current_trace_id() or client.create_trace_id(seed=task.task_id)
+            if success:
+                correction = f"[correction] task success: {message[:200] if message else 'no output'}"
+            else:
+                correction = f"[correction] task failed: {error[:200] if error else 'unknown'}. expected: [expert review needed]"
+            client.create_score(
+                trace_id=trace_id,
+                name="output",
+                value=correction,
+                data_type="CORRECTION",
+                comment=f"[statusMessage] success={success}, iteration={task.iteration_count}",
+            )
+            log(self.name, "INFO", f"[Correction] recorded: {task.task_id[:12]}...")
+        except Exception as e:
+            log(self.name, "WARNING", f"[Correction] record failed: {e}")
+
+
+    def _fetch_trace_summary(self, task):
+        """Fetch recent trace observations via Litefuse API and print summary."""
+        if str(os.getenv("LANGFUSE_TRACING_ENABLED", "")).lower() in ("0", "false", "off", "no") or not os.getenv("LANGFUSE_PUBLIC_KEY"):
+            return
+        try:
+            from langfuse import get_client
+            lf = get_client()
+            trace_id = lf.get_current_trace_id()
+            if not trace_id:
+                trace_id = lf.create_trace_id(seed=task.task_id)
+            result = lf.api.legacy.observations_v1.get_many(
+                trace_id=trace_id,
+                limit=20,
+            )
+            print(f"\n[Trace] Task: {task.task_id[:12]}...  trace_id={trace_id[:16]}...")
+            print(f"[Trace] Observations: {len(result.data)} total")
+            for i, obs in enumerate(result.data, 1):
+                usage = ""
+                if hasattr(obs, "total_usage") and obs.total_usage:
+                    usage = f" tokens={obs.total_usage}"
+                level = getattr(obs, "level", "")
+                print(f"  {i}. [{obs.type}] {obs.name}  level={level}{usage}")
+            print(f"[Trace Obs] --- end ---\n")
+
+            # --- 追加测试：Traces API ---
+            try:
+                trace_obj = lf.api.trace.get(trace_id)
+                print(f"[Trace API] name={trace_obj.name}, userId={trace_obj.user_id}, "
+                      f"sessionId={trace_obj.session_id}, tags={trace_obj.tags}")
+            except Exception as te:
+                print(f"[Trace API] failed: {te}")
+
+            # --- 追加测试：Scores API ---
+            try:
+                scores = lf.api.scores.get_many(trace_id=trace_id, limit=10)
+                if scores and hasattr(scores, "data"):
+                    print(f"[Scores API] {len(scores.data)} scores found")
+                    for s in scores.data[:3]:
+                        print(f"  score: name={s.name}, value={str(s.value)[:80]}, type={s.data_type}")
+            except Exception as se:
+                print(f"[Scores API] failed: {se}")
+
+            print(f"[Trace] --- end ---\n")
+        except Exception as e:
+            print(f"[Trace] fetch failed: {e}")
+
+    # ========== 任务存储 ==========
+
+    async def _save_task_memory(self, task: Task):
+        """存储任务记忆到MySQL（完整版 + 摘要版）"""
+        # 完整版
+        self.store.save_raw_memory(
             task_id=task.task_id,
-            user_id=task.user_id,
-            summary=summary_data.get("summary", ""),
-            key_points=summary_data.get("key_points", []),
-            lessons_learned=summary_data.get("lessons_learned", ""),
-            useful_tools_used=summary_data.get("useful_tools_used", []),
-            instruction_preview=task.instruction[:200],
-            result_preview=task.final_result[:200] if task.final_result else "",
-            tags=summary_data.get("tags", []),
-            importance_score=summary_data.get("importance_score", 0.5),
+            user_id="creator",
+            instruction=task.instruction,
+            final_result=task.final_result,
+            isolated_memory=task.isolated_memory,
+            subtasks=[],
+            duration=(task.completed_at - task.created_at).total_seconds(),
+            iteration_count=task.iteration_count,
             completed_at=task.completed_at
         )
+
+        # ===== 已停用（保留原函数/旧表，未来评估或记忆转换可能复用）：LLM 任务摘要 =====
+        # summary_data = await self._generate_task_summary(task)
+        # self.store.save_summary_memory(
+        #     task_id=task.task_id,
+        #     user_id="creator",
+        #     summary=summary_data.get("summary", ""),
+        #     key_points=summary_data.get("key_points", []),
+        #     lessons_learned=summary_data.get("lessons_learned", ""),
+        #     useful_tools_used=summary_data.get("useful_tools_used", []),
+        #     instruction_preview=task.instruction[:200],
+        #     result_preview=task.final_result[:200] if task.final_result else "",
+        #     tags=summary_data.get("tags", []),
+        #     importance_score=summary_data.get("importance_score", 0.5),
+        #     completed_at=task.completed_at
+        # )
 
         log(self.name, "INFO", f"💾 任务记忆已存储: {task.task_id}")
 
@@ -889,7 +1126,72 @@ class CreatorAgent:
             "importance_score": 0.5
         }
 
-    # ========== RAG 工作经验 ==========
+    # ========== ✅ 合并簿记（一次LLM替代3次） ==========
+
+    async def _generate_task_bookkeeping(self, task: Task) -> Dict[str, Any]:
+        """合并生成任务摘要 + RAG工作经验 + 分类 —— 一次 LLM 调用"""
+        memory_snippet = self._format_memory(task.isolated_memory[-15:])
+
+        existing_categories = self.rag_manager.get_all_categories(self.name)
+        category_list = "\n".join([
+            f"- {c.category}: {c.description or c.category}"
+            for c in existing_categories
+        ]) if existing_categories else "（暂无分类）"
+
+        prompt = f"""请为以下已完成的任务，一次性生成任务摘要和工作经验记录。
+
+【任务指令】{task.instruction}
+【执行结果】{task.final_result if task.final_result else "无"}
+【执行记录】{memory_snippet[:1000]}
+
+【已有RAG分类】
+{category_list}
+
+返回严格JSON格式（不要markdown代码块，不要额外文字，只返回JSON）：
+{{
+    "task_summary": {{
+        "summary": "任务摘要（80-150字，概述做了什么、怎么做的、结果如何）",
+        "key_points": ["关键点1", "关键点2", "关键点3"],
+        "lessons_learned": "经验教训（如果有），否则为空字符串",
+        "useful_tools_used": ["工具1", "工具2"],
+        "tags": ["标签1", "标签2"],
+        "importance_score": 0.5
+    }},
+    "rag_experience": {{
+        "summary": "工作经验总结（包含任务目标、执行方法、执行结果，不超过80字）",
+        "category": "分类名（匹配已有分类或新建，简短英文小写下划线，如video_generate）"
+    }}
+}}"""
+
+        try:
+            response = await self._call_llm_async("生成任务簿记", prompt)
+            result = self._parse_json(response)
+            if result and "task_summary" in result and "rag_experience" in result:
+                log(self.name, "INFO", "📋 合并簿记生成成功")
+                return result
+        except Exception as e:
+            log(self.name, "WARNING", f"合并簿记生成失败: {e}")
+
+        # fallback
+        fallback_summary = f"任务: {task.instruction[:50]}..."
+        if task.final_result:
+            fallback_summary += f" 结果: {task.final_result[:50]}"
+        return {
+            "task_summary": {
+                "summary": fallback_summary,
+                "key_points": [],
+                "lessons_learned": "",
+                "useful_tools_used": [],
+                "tags": [],
+                "importance_score": 0.5
+            },
+            "rag_experience": {
+                "summary": fallback_summary,
+                "category": "general"
+            }
+        }
+
+    # ========== RAG 工作经验（保留，供外部调用） ==========
 
     async def _generate_rag_experience_summary(self, task: Task) -> str:
         memory_snippet = self._format_memory(task.isolated_memory[-15:])
@@ -933,7 +1235,7 @@ class CreatorAgent:
             # 2. 构建经验对象（包含 category）
             exp = RAGExperience(
                 task_id=task.task_id,
-                user_id=task.user_id,
+                user_id="creator",
                 instruction=task.instruction,
                 summary=experience_summary,
                 state_path=state_path_str,

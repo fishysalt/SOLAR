@@ -2,6 +2,7 @@
 
 import json
 import sys
+import time
 import asyncio
 import threading
 import concurrent.futures
@@ -27,6 +28,34 @@ from .utils import (
     send_callback
 )
 from .rag.knowledge_base import KnowledgeBase
+from shared.config import get_mysql_config
+from conductor.rag import RAGManager, RAGExperience
+
+
+def _append_engineer_tool_event(task, tool_name: str, tool_args, *,
+                                result: str, success: bool, error: str, elapsed: float):
+    """记录 Engineer ReAct 中的工具调用事件，供经验线使用。"""
+    try:
+        from shared.experience import get_tool_categories
+        try:
+            categories = get_tool_categories("engineer", tool_name)
+        except Exception:
+            categories = ["general"]
+        events = getattr(task, "tool_events", None)
+        if events is None:
+            events = []
+            task.tool_events = events
+        events.append({
+            "tool": tool_name,
+            "args": tool_args if isinstance(tool_args, dict) else {"raw": str(tool_args)},
+            "result": result,
+            "success": bool(success),
+            "error": error or "",
+            "elapsed": float(elapsed or 0.0),
+            "categories": categories,
+        })
+    except Exception:
+        pass
 
 
 class EngineerAgent:
@@ -69,7 +98,14 @@ class EngineerAgent:
                 log(self.name, "WARNING", f"摘要生成失败: {e}")
                 return None
 
-        self.memory = AgentMemory(self.name, memory_dir, llm_callback=llm_summary_callback)
+        self.mysql_config = get_mysql_config("engineer")
+        self.memory = AgentMemory(
+            self.name,
+            memory_dir,
+            config={"mysql": self.mysql_config, "redis": {"host": "localhost", "port": 6379, "db": 0}},
+            llm_callback=llm_summary_callback,
+        )
+        self.rag_manager = RAGManager(self.mysql_config)
 
         # 调试：输出记忆路径
         print(f"🔍 [DEBUG] Engineer 记忆目录: {memory_dir}")
@@ -183,6 +219,12 @@ class EngineerAgent:
                 {"role": "user", "content": instruction}
             ]
 
+        try:
+            from shared.experience import safe_append_experience_context
+            safe_append_experience_context(self, task)
+        except Exception:
+            pass
+
         with self._task_lock:
             self._tasks[task_id] = task
 
@@ -278,6 +320,12 @@ class EngineerAgent:
         if result.get("status") == "success":
             result["output_files"] = new_files
         result["task_id"] = task_id
+        try:
+            from shared.experience import safe_finalize_task_experience, extract_used_categories
+            safe_finalize_task_experience(self, task, result.get("status") == "success")
+            result["used_categories"] = extract_used_categories(self.name, task)
+        except Exception:
+            result.setdefault("used_categories", [])
 
         # 添加到短期记忆
         self.memory.add_short_term("assistant", result.get("message", ""))
@@ -372,12 +420,16 @@ class EngineerAgent:
                     self._update_task_status(task_id, TaskStatus.COMPLETED)
                     task.completed_at = datetime.now()
                     self._emit_process(f"✅ 任务完成: {task.final_result[:50]}...", "✅")
+                    self._persist_task(task, success=True)
                     return {"status": "success", "message": task.final_result}
 
                 if action == "fail":
                     task.error = decision.get("reason", "LLM决定终止任务")
                     self._update_task_status(task_id, TaskStatus.FAILED)
+                    task.completed_at = datetime.now()
                     self._emit_process(f"❌ 任务失败: {task.error[:50]}", "❌")
+                    self._record_task_error(task, "engineer_task_failed", task.error)
+                    self._persist_task(task, success=False)
                     return {"status": "error", "error": task.error}
 
                 if action == "reply":
@@ -412,16 +464,28 @@ class EngineerAgent:
                     self._emit_process(f"🔧 执行工具: {tool_name}", "🔧")
 
                     try:
+                        t0 = time.time()
                         result = self.tools.execute(tool_name, **tool_args)
+                        elapsed = time.time() - t0
                         subtask.status = SubtaskStatus.COMPLETED
                         subtask.result = result
                         subtask.completed_at = datetime.now()
                         self._emit_process(f"✅ 工具 {tool_name} 执行完成", "✅")
+                        _append_engineer_tool_event(
+                            task, tool_name, tool_args, result=str(result),
+                            success=not str(result).lstrip().startswith("❌"),
+                            error="" if not str(result).lstrip().startswith("❌") else str(result),
+                            elapsed=elapsed,
+                        )
                     except Exception as e:
                         subtask.status = SubtaskStatus.FAILED
                         subtask.error = str(e)
                         subtask.completed_at = datetime.now()
                         self._emit_process(f"❌ 工具 {tool_name} 失败: {str(e)[:50]}", "❌")
+                        _append_engineer_tool_event(
+                            task, tool_name, tool_args, result="",
+                            success=False, error=str(e), elapsed=0.0,
+                        )
 
                     task.updated_at = datetime.now()
                     continue
@@ -434,10 +498,17 @@ class EngineerAgent:
             # 达到最大迭代次数
             task.error = f"达到最大迭代次数 ({task.max_iterations})"
             self._update_task_status(task_id, TaskStatus.FAILED)
+            task.completed_at = datetime.now()
+            self._record_task_error(task, "max_iterations", task.error)
+            self._persist_task(task, success=False)
             return {"status": "error", "error": task.error}
 
         except Exception as e:
             log(self.name, "ERROR", f"任务执行异常: {task_id} - {e}", error=True)
+            task.error = str(e)
+            task.completed_at = datetime.now()
+            self._update_task_status(task_id, TaskStatus.FAILED)
+            self._record_task_error(task, "task_exception", str(e))
             return {"status": "error", "error": str(e)}
 
     # ========== LLM 决策 ==========
@@ -487,7 +558,7 @@ class EngineerAgent:
                     {"role": "user", "content": prompt}
                 ],
                 temperature=0.3,
-                max_tokens=600
+                max_tokens=1800
             )
 
         try:
@@ -616,6 +687,79 @@ class EngineerAgent:
             log(self.name, "INFO", f"⏹️ 任务已取消: {task_id}")
 
         return True
+
+    # ========== 自进化：落库与自动修复 ==========
+
+    def _record_task_error(self, task: Task, error_type: str, message: str):
+        try:
+            from evolution.recorder import record_error
+
+            record_error(
+                agent=self.name,
+                original_task=task.instruction,
+                error_type=error_type,
+                message=message,
+                task_id=task.task_id,
+                user_id=task.user_id,
+                context={
+                    "subtasks": [st.to_dict() for st in task.subtasks][-5:],
+                    "reasoning_history": task.reasoning_history[-5:],
+                },
+                source_file=__file__,
+                auto_dispatch=False,
+            )
+        except Exception:
+            pass
+        try:
+            from shared.experience import safe_finalize_task_experience
+            safe_finalize_task_experience(self, task, False)
+        except Exception:
+            pass
+
+    def _persist_task(self, task: Task, success: bool):
+        """把 engineer 任务写入 MySQL raw/summary，便于审计与量化。"""
+        try:
+            from shared.experience import safe_finalize_task_experience
+            safe_finalize_task_experience(self, task, success)
+        except Exception:
+            pass
+        try:
+            if task.completed_at is None:
+                task.completed_at = datetime.now()
+            store = self.memory.store
+            store.save_raw_memory(
+                task_id=task.task_id,
+                user_id=task.user_id,
+                instruction=task.instruction,
+                final_result=task.final_result,
+                isolated_memory=task.isolated_memory,
+                subtasks=[st.to_dict() for st in task.subtasks],
+                duration=(task.completed_at - task.created_at).total_seconds(),
+                iteration_count=task.iteration_count,
+                completed_at=task.completed_at,
+            )
+            summary = (task.final_result or task.error or "")[:500]
+            store.save_summary_memory(
+                task_id=task.task_id,
+                user_id=task.user_id,
+                summary=summary or "engineer task",
+                key_points=[st.tool_name for st in task.subtasks][-5:],
+                lessons_learned=task.error or "",
+                useful_tools_used=[st.tool_name for st in task.subtasks if st.status == SubtaskStatus.COMPLETED],
+                instruction_preview=task.instruction[:200],
+                result_preview=(task.final_result or "")[:200],
+                tags=["engineer", "success" if success else "failed"],
+                importance_score=0.6 if success else 0.3,
+                completed_at=task.completed_at,
+            )
+        except Exception as e:
+            log(self.name, "WARNING", f"engineer 任务落库失败: {e}")
+
+    async def repair_error(self, error_id: str) -> Dict[str, Any]:
+        """自进化修复入口：供 /api/repair 与 Conductor 调用。"""
+        from .repair import repair_error as _repair_error
+
+        return await _repair_error(self, error_id)
 
     # ========== 原有方法 ==========
 

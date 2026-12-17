@@ -38,7 +38,7 @@ class FileTransfer:
         self.output_dir.mkdir(exist_ok=True)
         
         self._file_metadata.clear()
-        print("🗂️ 文件通道已重置")
+        print(" [OK] 文件通道已重置")
     
     def _get_file_hash(self, file_path: Path) -> str:
         """计算文件哈希（用于去重）"""

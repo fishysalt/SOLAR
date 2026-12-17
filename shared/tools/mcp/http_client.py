@@ -175,16 +175,51 @@ class HTTPMCPClient:
     
     def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
         print(f"   🔍 [MCP] 原始参数: {arguments}")
-    
         # 转换参数中的本地图片路径
         converted_args = self._convert_image_paths_to_base64(arguments)
-    
         print(f"   🔍 [MCP] 转换后参数: {converted_args}")
-        result = self._send_request("tools/call", {
-            "name": tool_name,
-            "arguments": converted_args
-        })
-        
+
+        from .trace_context import build_mcp_meta
+
+        # ---------- mcp-prepare: 序列化 payload ----------
+        try:
+            from langfuse import get_client
+            lf = get_client()
+            with lf.start_as_current_observation(
+                as_type="span",
+                name=f"mcp-prepare: {tool_name}",
+                input=converted_args,
+            ) as prep_span:
+                payload = {"name": tool_name, "arguments": converted_args}
+                meta = build_mcp_meta()
+                if meta:
+                    payload["_meta"] = meta
+                prep_span.update(output=str(payload)[:500], metadata={"server": self.server_name})
+        except Exception:
+            payload = {"name": tool_name, "arguments": converted_args}
+            meta = build_mcp_meta()
+            if meta:
+                payload["_meta"] = meta
+
+        # ---------- mcp-request: 发送 + 等待 ----------
+        try:
+            from langfuse import get_client
+            lf = get_client()
+            with lf.start_as_current_observation(
+                as_type="span",
+                name=f"mcp-request: {tool_name}",
+                input=payload,
+            ) as req_span:
+                result = self._send_request("tools/call", payload)
+                req_span.update(
+                    output=str(result)[:500] if result else "no response",
+                    status_message="success" if result else "error",
+                    level="DEFAULT" if result else "ERROR",
+                )
+        except Exception:
+            result = self._send_request("tools/call", payload)
+
+        # ---------- mcp-response: 解析结果 ----------
         if result and "content" in result:
             content_parts = []
             for content in result["content"]:
@@ -192,9 +227,11 @@ class HTTPMCPClient:
                     content_parts.append(content.get("text", ""))
                 elif content.get("type") == "image":
                     content_parts.append(f"[图片: {content.get('data', '')[:50]}...]")
-            return "\n".join(content_parts) if content_parts else "工具执行完成"
-        
-        return "工具执行失败：无响应"
+            output = "\n".join(content_parts) if content_parts else "工具执行完成"
+        else:
+            output = "工具执行失败：无响应"
+
+        return output
     
     def close(self):
         if self._client:

@@ -27,55 +27,64 @@ def create_mcp_tool(
     
     返回执行结果信息。
     """
-    # 从全局配置获取MySQL连接信息（共享同一个配置）
-    from ..registry import get_tool_registry
-    registry = get_tool_registry()
-    # 确保registry已初始化mysql
-    # 假设已调用 init_mysql
-    
+    from shared.config import get_mysql_config
+
+    cfg = get_mysql_config()
     try:
-        conn = registry._get_mysql_connection()
-        cursor = conn.cursor()
-        
-        # 检查是否存在
-        cursor.execute(
-            "SELECT id FROM mcp_agent_tools WHERE agent_name = %s AND tool_name = %s",
-            (agent_name, tool_name)
+        conn = pymysql.connect(
+            host=cfg.get("host", "localhost"),
+            port=int(cfg.get("port", 3306)),
+            user=cfg.get("user", "root"),
+            password=str(cfg.get("password", "")),
+            database=cfg.get("database", "solar_ma"),
+            charset="utf8mb4",
+            autocommit=True,
         )
-        exists = cursor.fetchone()
-        
-        if exists:
-            # 更新
-            cursor.execute("""
-                UPDATE mcp_agent_tools
-                SET server_name = %s, server_type = %s, command = %s, args = %s,
-                    base_url = %s, headers = %s, description = %s, parameters = %s,
-                    timeout = %s, extra_metadata = %s, updated_at = NOW()
-                WHERE agent_name = %s AND tool_name = %s
-            """, (
-                server_name, server_type, command, json.dumps(args) if args else None,
-                base_url, json.dumps(headers) if headers else None,
-                description, json.dumps(parameters) if parameters else None,
-                timeout, json.dumps(extra_metadata) if extra_metadata else None,
-                agent_name, tool_name
-            ))
-            result = f"✅ MCP工具 '{tool_name}' 已更新"
+        cursor = conn.cursor()
+
+        # 1) 写入/更新 MCP Server 配置（与真实表结构一致）
+        if server_type == "http":
+            if not base_url:
+                return "❌ http 类型必须提供 base_url"
+        elif server_type == "stdio":
+            if not command:
+                return "❌ stdio 类型必须提供 command"
         else:
-            # 插入
-            cursor.execute("""
-                INSERT INTO mcp_agent_tools
-                (agent_name, tool_name, server_name, server_type, command, args,
-                 base_url, headers, description, parameters, timeout, extra_metadata)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """, (
-                agent_name, tool_name, server_name, server_type, command, json.dumps(args) if args else None,
-                base_url, json.dumps(headers) if headers else None,
-                description, json.dumps(parameters) if parameters else None,
-                timeout, json.dumps(extra_metadata) if extra_metadata else None
-            ))
-            result = f"✅ MCP工具 '{tool_name}' 已创建"
-        
-        conn.commit()
+            return "❌ server_type 必须是 stdio 或 http"
+
+        cursor.execute("""
+            INSERT INTO mcp_server_configs
+                (agent_name, server_name, server_type, command, args, base_url, headers, timeout, is_enabled, extra_metadata)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s)
+            ON DUPLICATE KEY UPDATE
+                server_type=VALUES(server_type), command=VALUES(command), args=VALUES(args),
+                base_url=VALUES(base_url), headers=VALUES(headers), timeout=VALUES(timeout),
+                is_enabled=1, extra_metadata=VALUES(extra_metadata), updated_at=NOW()
+        """, (
+            agent_name, server_name, server_type, command,
+            json.dumps(args, ensure_ascii=False) if args is not None else None,
+            base_url,
+            json.dumps(headers, ensure_ascii=False) if headers is not None else None,
+            timeout,
+            json.dumps(extra_metadata, ensure_ascii=False) if extra_metadata else None,
+        ))
+
+        # 2) 写入/更新工具实例行（mcp_agent_tools 真实字段）
+        cursor.execute("""
+            INSERT INTO mcp_agent_tools
+                (agent_name, server_name, tool_name, description, parameters, timeout, is_available, extra_metadata)
+            VALUES (%s, %s, %s, %s, %s, %s, 1, %s)
+            ON DUPLICATE KEY UPDATE
+                server_name=VALUES(server_name), description=VALUES(description),
+                parameters=VALUES(parameters), timeout=VALUES(timeout),
+                is_available=1, extra_metadata=VALUES(extra_metadata), updated_at=NOW()
+        """, (
+            agent_name, server_name, tool_name, description or tool_name,
+            json.dumps(parameters or {"type": "object", "properties": {}}, ensure_ascii=False),
+            timeout,
+            json.dumps(extra_metadata, ensure_ascii=False) if extra_metadata else None,
+        ))
+        result = f"✅ MCP工具 '{tool_name}' 已注册（agent={agent_name}, server={server_name}, type={server_type}）"
         cursor.close()
         conn.close()
         return result

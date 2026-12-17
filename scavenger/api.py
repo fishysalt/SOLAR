@@ -240,3 +240,13 @@ async def reload_knowledge():
         return {"status": "success", "message": "知识库已重新加载"}
     except Exception as e:
         return {"status": "error", "error": str(e)}
+
+
+@app.post("/api/tools/reload")
+async def reload_tools():
+    try:
+        scavenger = get_scavenger_instance()
+        count = scavenger.tools.reload_agent_tools(scavenger.name)
+        return {"status": "success", "tools_count": count, "tools": scavenger.tools.list_tools(scavenger.name)}
+    except Exception as e:
+        return {"status": "error", "error": str(e)}

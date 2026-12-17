@@ -14,6 +14,7 @@ from datetime import datetime
 from enum import Enum
 from openai import OpenAI
 from shared.states import get_state_registry
+from shared.config import apply_mysql_override
 sys.path.insert(0, str(Path(__file__).parent.parent))
 # 新的工具调用模式（数据库驱动）
 from shared.tools import get_tool_registry, ToolInfo, ToolType
@@ -130,6 +131,7 @@ class ScavengerAgent:
         # ========== 2. 加载配置 ==========
         config_path = Path(__file__).parent / "config.yaml"
         self.config = self._load_config(config_path)
+        self.config = apply_mysql_override(self.config, self.name)
 
         # ========== 3. RAG 知识库 ==========
         rag_dir = Path(__file__).parent / "rag"
@@ -258,23 +260,24 @@ class ScavengerAgent:
         task_id = self._generate_task_id()
         task = Task(task_id, user_id, instruction)
 
-        # 1. 获取最近3个任务摘要
-        recent_summaries = self.store.get_recent_summaries_sync(user_id, limit=3)
-
-        # 2. LLM 筛选有用信息
-        useful_info = self._extract_useful_info(recent_summaries, instruction)
-
-        # 3. 获取 RAG 经验上下文
-        rag_context = self._get_rag_context(instruction)
+        # ===== 已停用（保留原函数/旧表，未来评估或记忆转换可能复用）=====
+        # 原 LLM 摘要筛选 + 旧 RAG 经验上下文（由 shared.experience 算法经验线替代）
+        # recent_summaries = self.store.get_recent_summaries_sync(user_id, limit=3)
+        # useful_info = self._extract_useful_info(recent_summaries, instruction)
+        # rag_context = self._get_rag_context(instruction)
 
         # 4. 初始化 isolated_memory
         permanent_prompt = self.memory.get_permanent_prompt()
         task.isolated_memory = [
             {"role": "system", "content": permanent_prompt},
-            {"role": "system", "content": useful_info if useful_info else "无历史参考信息"},
-            {"role": "system", "content": rag_context if rag_context else "无历史经验参考"},
             {"role": "user", "content": instruction}
         ]
+        self._append_evolution_lessons(task)
+        try:
+            from shared.experience import safe_append_experience_context
+            safe_append_experience_context(self, task)
+        except Exception:
+            pass
 
         # 5. 存储到Redis
         self.store.save_task_memory(task.task_id, task.isolated_memory)
@@ -288,18 +291,27 @@ class ScavengerAgent:
     def _create_task_with_id(self, task_id: str, user_id: str, instruction: str) -> Task:
         """使用指定task_id创建任务（供handle_task调用）"""
         task = Task(task_id, user_id, instruction)
+        try:
+            self.tools.reload_agent_tools(self.name)
+        except Exception as e:
+            log(self.name, "WARNING", f"工具重载失败: {e}")
 
-        recent_summaries = self.store.get_recent_summaries_sync(user_id, limit=3)
-        useful_info = self._extract_useful_info(recent_summaries, instruction)
-        rag_context = self._get_rag_context(instruction)
+        # ===== 已停用（保留原函数/旧表）：原 LLM 摘要筛选 + 旧 RAG 经验上下文 =====
+        # recent_summaries = self.store.get_recent_summaries_sync(user_id, limit=3)
+        # useful_info = self._extract_useful_info(recent_summaries, instruction)
+        # rag_context = self._get_rag_context(instruction)
 
         permanent_prompt = self.memory.get_permanent_prompt()
         task.isolated_memory = [
             {"role": "system", "content": permanent_prompt},
-            {"role": "system", "content": useful_info if useful_info else "无历史参考信息"},
-            {"role": "system", "content": rag_context if rag_context else "无历史经验参考"},
             {"role": "user", "content": instruction}
         ]
+        self._append_evolution_lessons(task)
+        try:
+            from shared.experience import safe_append_experience_context
+            safe_append_experience_context(self, task)
+        except Exception:
+            pass
 
         self.store.save_task_memory(task.task_id, task.isolated_memory)
 
@@ -308,6 +320,18 @@ class ScavengerAgent:
 
         log(self.name, "INFO", f"📋 任务创建: {task_id}")
         return task
+
+    def _append_evolution_lessons(self, task: "Task"):
+        try:
+            from evolution.experience import get_lessons, format_lessons_block
+
+            lessons = get_lessons(self.name, task.instruction, limit=3)
+            block = format_lessons_block(lessons)
+            if block:
+                idx = max(0, len(task.isolated_memory) - 1)
+                task.isolated_memory.insert(idx, {"role": "system", "content": block})
+        except Exception:
+            pass
 
     def _extract_useful_info(self, summaries: List[Dict], instruction: str) -> str:
         if not summaries:
@@ -404,6 +428,16 @@ class ScavengerAgent:
 
     def _get_rag_context_keyword(self, instruction: str) -> str:
         try:
+            from evolution.experience import search_agent_rag
+
+            hits = search_agent_rag(self.rag_manager, self.name, instruction, limit=5)
+            if hits:
+                lines = ["【历史工作经验参考】"]
+                for exp in hits:
+                    summary = (exp.get('summary') or '')[:180]
+                    lines.append(f"- [{exp.get('category', '')}] {summary}")
+                return "\n".join(lines)
+
             keywords = self._extract_keywords(instruction)
             categories = self.rag_manager.get_all_categories(self.name)
             if not categories:
@@ -417,7 +451,7 @@ class ScavengerAgent:
                 if matched_category:
                     break
             if not matched_category:
-                matched_category = categories[0].category if categories else ""
+                return ""
             experiences = self.rag_manager.get_experiences(
                 agent_name=self.name,
                 category=matched_category,
@@ -445,7 +479,7 @@ class ScavengerAgent:
             model=self.model,
             messages=[{"role": "user", "content": prompt}],
             temperature=temperature,
-            max_tokens=1000
+            max_tokens=2000
         )
         return response.choices[0].message.content
 
@@ -458,7 +492,7 @@ class ScavengerAgent:
                     {"role": "user", "content": user_prompt}
                 ],
                 temperature=0.3,
-                max_tokens=1000
+                max_tokens=2500
             )
 
         with concurrent.futures.ThreadPoolExecutor() as executor:
@@ -522,6 +556,12 @@ class ScavengerAgent:
         if result.get("status") == "success":
             result["output_files"] = new_files
         result["task_id"] = task_id
+        try:
+            from shared.experience import safe_finalize_task_experience, extract_used_categories
+            safe_finalize_task_experience(self, task, result.get("status") == "success")
+            result["used_categories"] = extract_used_categories(self.name, task)
+        except Exception:
+            result.setdefault("used_categories", [])
 
         self.memory.add_short_term("assistant", result.get("message", ""))
 
@@ -611,11 +651,16 @@ class ScavengerAgent:
     async def _decide_next_state(self, task: Task) -> Optional[Dict[str, Any]]:
         memory_text = self._format_memory(task.isolated_memory)
         states_desc = self._build_states_description(task.level)  # 动态生成状态列表
+        tools_summary = self.tools.get_tools_summary(self.name) if self.tools else "（当前没有可用工具）"
 
         user_prompt = f"""{memory_text}
 
     {states_desc}
 
+【可用工具】
+{tools_summary}
+
+调用工具时请输出 state=call_tool，data={{"tool_name": "工具名", "args": {{...}}}}。
     请根据当前任务状态，从上述可用状态中选择最合适的下一步状态。只返回JSON。"""
 
         system_prompt = r"""你是任务执行专家，负责决定任务的下一个状态。
@@ -624,11 +669,11 @@ class ScavengerAgent:
 - 根据当前任务上下文和提供的可用状态列表，选择最合适的下一步状态。
 - 如果调用工具（call_tool）且结果需要保存到本地，默认输出目录为 "E:\Agents\SOLAR_MA\scavenger\data\output"。
 - 如果任务完成并返回链接（reply），请确保返回完整的链接，包括所有权限参数（如 expired=xxx）。
+- 完成任务需要外部能力（如读取/写入文件、访问环境信息）时，必须优先选择 call_tool 调用工具（即使不确定工具是否存在，也按最贴切的 tool_name 与 args 尝试；系统会记录能力缺口并自动补齐）。
+- 不要编造需要从环境/文件获得的数据；没有证据时尝试调用工具。
 - 只返回JSON，不要附加其他文字。"""
 
         try:
-            tools_schemas = self.tools.get_schemas(self.name) if self.tools else None
-            
             def _sync_call():
                 return self.client.chat.completions.create(
                     model=self.model,
@@ -636,10 +681,8 @@ class ScavengerAgent:
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt}
                     ],
-                    tools=tools_schemas,
-                    tool_choice="auto",
                     temperature=0.3,
-                    max_tokens=1000
+                    max_tokens=2500
                 )
             
             with concurrent.futures.ThreadPoolExecutor() as executor:
@@ -712,7 +755,7 @@ class ScavengerAgent:
             else:
                 return {"status": "failed", "error": f"未知状态: {state_id}"}
 
-        self.states.update_state_execution(state_id)
+        self.states.update_state_execution(state_id, self.name)
         task.state_path.append(state_id)
         try:
             result = await state_info.handler(self, task, data)
@@ -737,6 +780,36 @@ class ScavengerAgent:
 
     # ========== 统一回传方法 ==========
 
+    def _record_task_error(self, task: Task, error_type: str, message: str, auto_dispatch: bool = True):
+        if getattr(task, "error_recorded", False):
+            return
+        try:
+            from evolution.recorder import record_error
+
+            record_error(
+                agent=self.name,
+                original_task=task.instruction,
+                error_type=error_type,
+                message=message,
+                task_id=task.task_id,
+                user_id=task.user_id,
+                context={
+                    "iteration": task.iteration_count,
+                    "state_path": list(task.state_path),
+                    "error": task.error,
+                },
+                source_file=__file__,
+                auto_dispatch=auto_dispatch,
+            )
+            task.error_recorded = True
+        except Exception:
+            pass
+        try:
+            from shared.experience import safe_finalize_task_experience
+            safe_finalize_task_experience(self, task, False)
+        except Exception:
+            pass
+
     async def _finalize_task(self, task: Task, success: bool, message: str = None, error: str = None) -> Dict[str, Any]:
         """
         统一任务完结方法
@@ -757,12 +830,21 @@ class ScavengerAgent:
             self._update_task_status(task.task_id, TaskStatus.FAILED)
             self._emit_process(f"❌ 任务失败: {error[:50] if error else '未知错误'}", "❌")
             log(self.name, "WARNING", f"❌ 任务失败: {task.task_id} - {error}")
+            self._record_task_error(task, "task_failed", error or "未知错误")
 
-        # 2. 存储任务记忆到MySQL
+        # 2. 存储任务记忆到MySQL（raw；原 LLM 摘要/RAG 已停用）
         await self._save_task_memory(task)
 
-        # 3. 存储RAG工作经验
-        await self._save_rag_experience(task)
+        # 3. 已停用（保留旧函数/旧表）：原 LLM RAG 经验写入由 shared.experience 替代
+        # await self._save_rag_experience(task)
+
+        # 新经验线：任务段结束按能力类别记录经验（零 LLM）
+        try:
+            from shared.experience import safe_finalize_task_experience, extract_used_categories
+            safe_finalize_task_experience(self, task, success)
+            used_categories = extract_used_categories(self.name, task)
+        except Exception:
+            used_categories = []
 
         # 4. 清理Redis
         self.store.delete_task_memory(task.task_id)
@@ -773,19 +855,21 @@ class ScavengerAgent:
                 "status": "success",
                 "message": message or "任务完成",
                 "output_files": self._list_output_files(),
-                "task_id": task.task_id
+                "task_id": task.task_id,
+                "used_categories": used_categories,
             }
         else:
             return {
                 "status": "failed",
                 "error": error or "未知错误",
-                "task_id": task.task_id
+                "task_id": task.task_id,
+                "used_categories": used_categories,
             }
 
     # ========== 任务存储 ==========
 
     async def _save_task_memory(self, task: Task):
-        """存储任务记忆到MySQL（完整版 + 摘要版）"""
+        """存储任务记忆到MySQL（仅 raw；原 LLM 摘要已停用，保留旧函数/旧表）"""
         self.store.save_raw_memory(
             task_id=task.task_id,
             user_id=task.user_id,
@@ -798,20 +882,21 @@ class ScavengerAgent:
             completed_at=task.completed_at
         )
 
-        summary_data = await self._generate_task_summary(task)
-        self.store.save_summary_memory(
-            task_id=task.task_id,
-            user_id=task.user_id,
-            summary=summary_data.get("summary", ""),
-            key_points=summary_data.get("key_points", []),
-            lessons_learned=summary_data.get("lessons_learned", ""),
-            useful_tools_used=summary_data.get("useful_tools_used", []),
-            instruction_preview=task.instruction[:200],
-            result_preview=task.final_result[:200] if task.final_result else "",
-            tags=summary_data.get("tags", []),
-            importance_score=summary_data.get("importance_score", 0.5),
-            completed_at=task.completed_at
-        )
+        # ===== 已停用（保留原函数/旧表，未来评估或记忆转换可能复用）：LLM 任务摘要 =====
+        # summary_data = await self._generate_task_summary(task)
+        # self.store.save_summary_memory(
+        #     task_id=task.task_id,
+        #     user_id=task.user_id,
+        #     summary=summary_data.get("summary", ""),
+        #     key_points=summary_data.get("key_points", []),
+        #     lessons_learned=summary_data.get("lessons_learned", ""),
+        #     useful_tools_used=summary_data.get("useful_tools_used", []),
+        #     instruction_preview=task.instruction[:200],
+        #     result_preview=task.final_result[:200] if task.final_result else "",
+        #     tags=summary_data.get("tags", []),
+        #     importance_score=summary_data.get("importance_score", 0.5),
+        #     completed_at=task.completed_at
+        # )
 
         log(self.name, "INFO", f"💾 任务记忆已存储: {task.task_id}")
 

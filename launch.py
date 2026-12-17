@@ -28,6 +28,14 @@ AGENT_PORTS = {
 
 # ========== 启动函数 ==========
 
+def _make_sub_env(agent_name: str) -> dict:
+    """构建子进程环境变量，清理从父进程继承的 LANGFUSE_* 变量"""
+    env = {**os.environ, "AGENT_NAME": agent_name}
+    for key in list(env.keys()):
+        if key.startswith("LANGFUSE_"):
+            del env[key]
+    return env
+
 def start_agent(agent_name: str, start_api: bool = True, start_ui: bool = True):
     """启动单个Agent的两个服务"""
     if agent_name not in AGENT_PORTS:
@@ -49,7 +57,7 @@ def start_agent(agent_name: str, start_api: bool = True, start_ui: bool = True):
                 "--reload"
             ],
             cwd=str(PROJECT_ROOT),
-            env={**os.environ, "AGENT_NAME": agent_name}
+            env=_make_sub_env(agent_name)
         )
         processes.append((f"{agent_name}-api", api_proc))
         time.sleep(1.5)
@@ -62,7 +70,7 @@ def start_agent(agent_name: str, start_api: bool = True, start_ui: bool = True):
                 sys.executable, "-m", f"{agent_name}.ui.app"
             ],
             cwd=str(PROJECT_ROOT),
-            env={**os.environ, "AGENT_NAME": agent_name}
+            env=_make_sub_env(agent_name)
         )
         processes.append((f"{agent_name}-ui", ui_proc))
         time.sleep(1.0)

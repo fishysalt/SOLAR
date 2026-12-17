@@ -13,6 +13,7 @@ from typing import List, Optional, Dict, Any
 
 from engineer.agent import get_engineer
 from engineer.models import CancelRequest
+import asyncio
 
 
 # ========== 数据模型 ==========
@@ -47,6 +48,14 @@ class KnowledgeSearchRequest(BaseModel):
 class KnowledgeAddRequest(BaseModel):
     content: str
     filename: Optional[str] = None
+
+
+class RepairRequest(BaseModel):
+    error_id: str
+    wait: bool = False
+
+
+_repair_tasks = set()
 
 
 # ========== 创建 FastAPI 应用 ==========
@@ -104,6 +113,17 @@ async def handle_task(request: TaskRequestV2):
 async def health_check():
     """健康检查"""
     return {"status": "ok", "agent": "engineer"}
+
+
+@app.post("/api/repair")
+async def repair_error(request: RepairRequest):
+    """自进化闭环入口：诊断并自动修复指定 error_id。"""
+    if request.wait:
+        return await engineer.repair_error(request.error_id)
+    task = asyncio.create_task(engineer.repair_error(request.error_id))
+    _repair_tasks.add(task)
+    task.add_done_callback(_repair_tasks.discard)
+    return {"status": "accepted", "error_id": request.error_id}
 
 
 # ========== 任务取消 API ==========

@@ -1,14 +1,19 @@
-"""Creator 记忆管理器"""
+"""Scavenger 记忆管理器"""
 
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from conductor.memory.agent_memory import AgentMemory
+from conductor.memory.agent_memory import (
+    AgentMemory,
+    ShortTermMemory,
+    LongTermMemory,
+    PermanentMemory,
+)
 
 
-class CreatorMemory(AgentMemory):
-    """Creator 专用记忆管理器"""
+class ScavengerMemory(AgentMemory):
+    """Scavenger 专用记忆管理器"""
     
     def __init__(self, agent_name: str = "scavenger"):
         # 使用 scavenger 专用路径

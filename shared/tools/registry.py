@@ -7,6 +7,7 @@ import pymysql
 import importlib
 import inspect
 import asyncio
+import functools
 import os
 import re
 from typing import Optional, Dict, Any, List, Callable, Tuple
@@ -60,17 +61,83 @@ class ToolRegistry:
             # builtin_agent_tools
             cursor.execute("SHOW TABLES LIKE 'builtin_agent_tools'")
             if not cursor.fetchone():
-                cursor.execute("""... (建表语句略，保持原样) ...""")
+                cursor.execute("""
+                    CREATE TABLE `builtin_agent_tools` (
+                        `id` bigint NOT NULL AUTO_INCREMENT,
+                        `agent_name` varchar(50) NOT NULL,
+                        `tool_name` varchar(100) NOT NULL,
+                        `module_name` varchar(255) NOT NULL,
+                        `object_name` varchar(100) NOT NULL,
+                        `description` text,
+                        `parameters` json DEFAULT NULL,
+                        `estimated_wait_time` float NOT NULL DEFAULT 0,
+                        `execution_count` int NOT NULL DEFAULT 0,
+                        `success_count` int NOT NULL DEFAULT 0,
+                        `success_rate` float NOT NULL DEFAULT 0,
+                        `is_available` tinyint(1) NOT NULL DEFAULT 1,
+                        `timeout` int unsigned NOT NULL DEFAULT 240,
+                        `last_error` text,
+                        `extra_metadata` json DEFAULT NULL,
+                        `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                        PRIMARY KEY (`id`),
+                        UNIQUE KEY `uk_agent_tool` (`agent_name`,`tool_name`),
+                        KEY `idx_agent_name` (`agent_name`)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+                """)
 
             # mcp_server_configs
             cursor.execute("SHOW TABLES LIKE 'mcp_server_configs'")
             if not cursor.fetchone():
-                cursor.execute("""... (建表语句略，保持原样) ...""")
+                cursor.execute("""
+                    CREATE TABLE `mcp_server_configs` (
+                        `id` bigint NOT NULL AUTO_INCREMENT,
+                        `agent_name` varchar(50) NOT NULL,
+                        `server_name` varchar(50) NOT NULL,
+                        `server_type` enum('stdio','http') NOT NULL,
+                        `command` varchar(255) DEFAULT NULL,
+                        `args` json DEFAULT NULL,
+                        `base_url` varchar(512) DEFAULT NULL,
+                        `headers` json DEFAULT NULL,
+                        `env` json DEFAULT NULL,
+                        `timeout` int unsigned NOT NULL DEFAULT 240,
+                        `is_enabled` tinyint(1) NOT NULL DEFAULT 1,
+                        `extra_metadata` json DEFAULT NULL,
+                        `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                        PRIMARY KEY (`id`),
+                        UNIQUE KEY `uk_agent_server` (`agent_name`,`server_name`),
+                        KEY `idx_agent_name` (`agent_name`)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+                """)
 
             # mcp_agent_tools
             cursor.execute("SHOW TABLES LIKE 'mcp_agent_tools'")
             if not cursor.fetchone():
-                cursor.execute("""... (建表语句略，保持原样) ...""")
+                cursor.execute("""
+                    CREATE TABLE `mcp_agent_tools` (
+                        `id` bigint NOT NULL AUTO_INCREMENT,
+                        `agent_name` varchar(50) NOT NULL,
+                        `server_name` varchar(50) NOT NULL,
+                        `tool_name` varchar(100) NOT NULL,
+                        `description` text,
+                        `parameters` json DEFAULT NULL,
+                        `estimated_wait_time` float NOT NULL DEFAULT 0,
+                        `execution_count` int NOT NULL DEFAULT 0,
+                        `success_count` int NOT NULL DEFAULT 0,
+                        `success_rate` float NOT NULL DEFAULT 0,
+                        `is_available` tinyint(1) NOT NULL DEFAULT 1,
+                        `timeout` int unsigned NOT NULL DEFAULT 240,
+                        `last_error` text,
+                        `extra_metadata` json DEFAULT NULL,
+                        `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                        PRIMARY KEY (`id`),
+                        UNIQUE KEY `uk_agent_tool` (`agent_name`,`tool_name`),
+                        KEY `idx_agent_name` (`agent_name`),
+                        KEY `idx_server_name` (`server_name`)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+                """)
 
             cursor.close()
             conn.close()
@@ -155,9 +222,16 @@ class ToolRegistry:
     # ========== 核心加载方法 ==========
 
     def load_tools_for_agent(self, agent_name: str) -> int:
+        # 重新加载时清空该 Agent 的工具归属，保证被停用/删除的生成工具立即失效
+        with self._lock:
+            self._agent_tools[agent_name] = []
         count = self._load_builtin_tools(agent_name) + self._load_mcp_tools(agent_name)
         print(f"📋 Agent '{agent_name}' 加载了 {count} 个工具")
         return count
+
+    def reload_agent_tools(self, agent_name: str) -> int:
+        """热重载某 Agent 的工具（用于自进化生成/修复工具后即时生效）。"""
+        return self.load_tools_for_agent(agent_name)
 
     def _load_builtin_tools(self, agent_name: str) -> int:
         try:
@@ -178,19 +252,37 @@ class ToolRegistry:
         for row in rows:
             try:
                 module = importlib.import_module(row['module_name'])
-                tool_dict = getattr(module, row['object_name'], None)
-                if not tool_dict or not isinstance(tool_dict, dict):
-                    print(f"⚠️ 无法加载工具 {row['tool_name']}: 对象不存在或非字典")
+                tool_obj = getattr(module, row['object_name'], None)
+                if tool_obj is None:
+                    print(f"⚠️ 无法加载工具 {row['tool_name']}: 对象不存在")
                     continue
 
+                # 兼容两种格式：ToolInfo 对象 / dict
+                if isinstance(tool_obj, dict):
+                    tool_name = tool_obj.get("name", row['tool_name'])
+                    desc = row['description'] or tool_obj.get('description', '')
+                    params = row['parameters'] or tool_obj.get('parameters', {})
+                    func = tool_obj.get('func')
+                    if not callable(func):
+                        print(f"⚠️ 无法加载工具 {row['tool_name']}: func 不可调用")
+                        continue
+                else:
+                    tool_name = getattr(tool_obj, "name", row['tool_name'])
+                    desc = row['description'] or getattr(tool_obj, "description", '')
+                    params = row['parameters'] or getattr(tool_obj, "parameters", {})
+                    func = getattr(tool_obj, "func", None)
+                    if not callable(func):
+                        print(f"⚠️ 无法加载工具 {row['tool_name']}: func 不可调用")
+                        continue
+
                 tool_info = ToolInfo(
-                    name=row['tool_name'],
-                    description=row['description'] or tool_dict.get('description', ''),
-                    func=tool_dict['func'],
-                    parameters=row['parameters'] or tool_dict.get('parameters', {}),
+                    name=tool_name,
+                    description=desc,
+                    func=func,
+                    parameters=(json.loads(params) if isinstance(params, str) else params) or {},
                     tool_type=ToolType.BUILTIN,
                     estimated_wait_time=row.get('estimated_wait_time', 0.0),
-                    is_async=inspect.iscoroutinefunction(tool_dict['func']),
+                    is_async=inspect.iscoroutinefunction(func),
                     last_execution_time=0.0,
                     execution_count=row.get('execution_count', 0),
                     success_count=row.get('success_count', 0),
@@ -206,6 +298,7 @@ class ToolRegistry:
                         self._agent_tools[agent_name] = []
                     if tool_info.name not in self._agent_tools[agent_name]:
                         self._agent_tools[agent_name].append(tool_info.name)
+                self._register_experience_category(agent_name, tool_info)
                 count += 1
                 print(f"   🔧 内置: {tool_info.name}")
             except Exception as e:
@@ -332,6 +425,10 @@ class ToolRegistry:
             )
             success = client.start()
             if success:
+                try:
+                    client.discover_tools()
+                except Exception as e:
+                    print(f"   ⚠️ stdio MCP 工具发现失败: {server_name} - {e}")
                 self._mcp_clients[server_name] = client
                 return client.tools
             else:
@@ -408,11 +505,39 @@ class ToolRegistry:
                         self._agent_tools[agent_name] = []
                     if tool_info.name not in self._agent_tools[agent_name]:
                         self._agent_tools[agent_name].append(tool_info.name)
+                self._register_experience_category(agent_name, tool_info)
                 count += 1
                 print(f"   🔌 MCP: {tool_info.name} (server: {row['server_name']})")
             except Exception as e:
                 print(f"⚠️ 注册 MCP 工具 {row.get('tool_name')} 失败: {e}")
         return count
+
+    def _register_experience_category(self, agent_name: str, tool_info: ToolInfo):
+        """工具录入/加载时绑定经验类别（可在工具 extra_metadata 中指定 category/keywords）。"""
+        try:
+            from shared.experience import register_tool_category
+
+            meta = tool_info.extra_metadata
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except Exception:
+                    meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            category = meta.get("category")
+            keywords = meta.get("category_keywords") or meta.get("keywords")
+            if isinstance(keywords, str):
+                keywords = [keywords]
+            register_tool_category(
+                agent_name,
+                tool_info.name,
+                category=category,
+                keywords=keywords if isinstance(keywords, list) else None,
+                description=tool_info.description,
+            )
+        except Exception as e:
+            print(f"   ⚠️ 经验类别登记失败({agent_name}:{getattr(tool_info, 'name', '?')}): {e}")
 
     def _create_mcp_call_wrapper(self, row: Dict) -> Callable:
         server_name = row['server_name']
@@ -472,7 +597,7 @@ class ToolRegistry:
                 result = await tool.func(**kwargs)
             else:
                 loop = asyncio.get_event_loop()
-                result = await loop.run_in_executor(None, tool.func, **kwargs)
+                result = await loop.run_in_executor(None, functools.partial(tool.func, **kwargs))
             success = True
         except Exception as e:
             error_msg = str(e)
@@ -555,6 +680,25 @@ class ToolRegistry:
             if agent_name:
                 return self._agent_tools.get(agent_name, []).copy()
             return list(self._tools.keys())
+
+    def get_tools_summary(self, agent_name: str = None) -> str:
+        """供 LLM 决策使用的工具清单摘要（可按 Agent 过滤）。"""
+        with self._lock:
+            if agent_name:
+                names = self._agent_tools.get(agent_name, [])
+                tools = [self._tools[n] for n in names if n in self._tools]
+            else:
+                tools = list(self._tools.values())
+        if not tools:
+            return "（当前没有可用工具）"
+        lines = []
+        for t in tools:
+            props = (t.parameters or {}).get("properties", {}) or {}
+            params_desc = ", ".join(
+                f"{k}:{v.get('type','any')}" for k, v in props.items() if isinstance(v, dict)
+            )
+            lines.append(f"- {t.name}({params_desc}): {t.description}")
+        return "\n".join(lines)
 
     def get_wait_time(self, tool_name: str) -> float:
         tool = self.get_tool(tool_name)

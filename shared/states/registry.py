@@ -26,6 +26,7 @@ class StateRegistry:
 
         self._states: Dict[str, StateInfo] = {}          # state_id -> StateInfo
         self._agent_states: Dict[str, List[str]] = {}   # agent_name -> [state_ids]
+        self._state_agent: Dict[str, str] = {}          # state_id -> agent_name (当前进程)
         self._lock = threading.Lock()
         self._mysql_config = None
 
@@ -126,6 +127,7 @@ class StateRegistry:
                 )
                 with self._lock:
                     self._states[state_info.state_id] = state_info
+                    self._state_agent[state_info.state_id] = agent_name
                     if agent_name not in self._agent_states:
                         self._agent_states[agent_name] = []
                     if state_info.state_id not in self._agent_states[agent_name]:
@@ -146,28 +148,40 @@ class StateRegistry:
             state_ids = self._agent_states.get(agent_name, [])
             return [self._states[sid] for sid in state_ids if sid in self._states and self._states[sid].permission_level <= level]
 
-    def update_state_execution(self, state_id: str) -> bool:
+    def update_state_execution(self, state_id: str, agent_name: str = None) -> bool:
         """增加状态的执行次数（内存中+1），并异步更新数据库"""
         with self._lock:
             state = self._states.get(state_id)
             if not state:
                 return False
             state.execution_count += 1
+            owner = agent_name or self._state_agent.get(state_id)
             # 异步更新数据库（使用线程）
             import threading
-            threading.Thread(target=self._update_db_execution_count, args=(state_id, state.execution_count), daemon=True).start()
+            threading.Thread(
+                target=self._update_db_execution_count,
+                args=(state_id, state.execution_count, owner),
+                daemon=True,
+            ).start()
             return True
 
-    def _update_db_execution_count(self, state_id: str, count: int):
+    def _update_db_execution_count(self, state_id: str, count: int, agent_name: str = None):
         """更新数据库中的 execution_count（同步）"""
         try:
             conn = self._get_mysql_connection()
             cursor = conn.cursor()
-            cursor.execute("""
-                UPDATE agent_states
-                SET execution_count = %s, updated_at = NOW()
-                WHERE state_id = %s
-            """, (count, state_id))
+            if agent_name:
+                cursor.execute("""
+                    UPDATE agent_states
+                    SET execution_count = %s, updated_at = NOW()
+                    WHERE agent_name = %s AND state_id = %s
+                """, (count, agent_name, state_id))
+            else:
+                cursor.execute("""
+                    UPDATE agent_states
+                    SET execution_count = %s, updated_at = NOW()
+                    WHERE state_id = %s
+                """, (count, state_id))
             cursor.close()
             conn.close()
         except Exception as e:

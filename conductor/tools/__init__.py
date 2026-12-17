@@ -18,6 +18,12 @@ def init_conductor_tools():
     if tools:
         registry.register_multiple(tools)
         print(f"✅ Conductor 工具已注册，共 {len(registry.list_tools())} 个")
+        try:
+            from shared.experience import register_tool_category
+            for tname in registry.list_tools():
+                register_tool_category("conductor", tname)
+        except Exception as e:
+            print(f"   ⚠️ conductor 经验类别登记失败: {e}")
     else:
         print(f"ℹ️ Conductor 暂无工具需要注册")
     return registry

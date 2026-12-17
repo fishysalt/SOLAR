@@ -45,6 +45,8 @@ class ShortTermMemory:
     
     def get_messages(self) -> List[Dict]:
         """获取所有消息"""
+        if not self.store.redis_client:
+            return list(getattr(self, "_mem_messages", []))
         key = self._short_term_key()
         data = self.store.redis_client.get(key)
         if data:
@@ -62,6 +64,9 @@ class ShortTermMemory:
     
     def _save_messages(self, messages: List[Dict]):
         """保存消息到Redis"""
+        if not self.store.redis_client:
+            self._mem_messages = list(messages)
+            return
         key = self._short_term_key()
         self.store.redis_client.setex(
             key,
@@ -95,7 +100,9 @@ class ShortTermMemory:
     
     def clear(self):
         """清空短期记忆"""
-        self.store.redis_client.delete(self._short_term_key())
+        self._mem_messages = []
+        if self.store.redis_client:
+            self.store.redis_client.delete(self._short_term_key())
 
 
 class LongTermMemory:

@@ -1,6 +1,7 @@
 """记忆存储层 - Redis（工作记忆）+ MySQL（长期记忆）"""
 
 import json
+import os
 import redis
 import pymysql
 from typing import Optional, Dict, Any, List
@@ -25,18 +26,23 @@ class MemoryStore:
         
         # ========== Redis 连接 ==========
         redis_config = self.config.get("redis", {})
-        try:
-            self.redis_client = redis.Redis(
-                host=redis_config.get("host", "localhost"),
-                port=redis_config.get("port", 6379),
-                db=redis_config.get("db", 0),
-                decode_responses=True
-            )
-            self.redis_client.ping()
-            print(f"✅ Redis 连接成功: {redis_config.get('host', 'localhost')}:{redis_config.get('port', 6379)}")
-        except Exception as e:
-            print(f"⚠️ Redis 连接失败: {e}，将使用内存模式")
+        if str(os.getenv("SOLAR_DISABLE_REDIS", "0")).lower() in ("1", "true", "on", "yes"):
             self.redis_client = None
+        else:
+            try:
+                self.redis_client = redis.Redis(
+                    host=redis_config.get("host", "localhost"),
+                    port=redis_config.get("port", 6379),
+                    db=redis_config.get("db", 0),
+                    decode_responses=True,
+                    socket_connect_timeout=0.3,
+                    socket_timeout=0.5,
+                )
+                self.redis_client.ping()
+                print(f"[OK] Redis连接成功: {redis_config.get('host', 'localhost')}:{redis_config.get('port', 6379)}")
+            except Exception as e:
+                print(f"[WARN] Redis连接失败: {e}, 使用内存模式")
+                self.redis_client = None
         
         # ========== MySQL 连接配置 ==========
         self.mysql_config = self.config.get("mysql", {})

@@ -1,5 +1,10 @@
 # creator/api.py
 
+# ⚠️ 必须在所有导入之前加载 .env（override=True），确保子 agent 使用自己的 LiteFuse key
+from dotenv import load_dotenv
+from pathlib import Path
+load_dotenv(dotenv_path=Path(__file__).parent / ".env", override=True)
+
 """Creator Agent HTTP API - 供 Conductor 调用"""
 
 import sys
@@ -238,5 +243,15 @@ async def reload_knowledge():
         creator = get_creator_instance()
         creator.reload_knowledge()
         return {"status": "success", "message": "知识库已重新加载"}
+    except Exception as e:
+        return {"status": "error", "error": str(e)}
+
+
+@app.post("/api/tools/reload")
+async def reload_tools():
+    try:
+        creator = get_creator_instance()
+        count = creator.tools.reload_agent_tools(creator.name)
+        return {"status": "success", "tools_count": count, "tools": creator.tools.list_tools(creator.name)}
     except Exception as e:
         return {"status": "error", "error": str(e)}

@@ -8,6 +8,9 @@
 
 # ========== Agent 配置文件（包含本地路径等）==========
 conductor/config.yaml
+creator/config.yaml
+scavenger/config.yaml
+engineer/config.yaml
 creator/tools/mcp/config.json
 scavenger/tools/mcp/config.json
 engineer/tools/mcp/config.json
@@ -91,3 +94,11 @@ build/
 .local/
 .env.local
 .env.*.local
+
+# ========== 自进化运行产物（可重新生成） ==========
+evolution_runs/
+evolution_runs_*.log
+evolution_unit_tests.log
+shared/errors/
+shared/tools/generated/*.py
+!shared/tools/generated/__init__.py

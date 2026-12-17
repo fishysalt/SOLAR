@@ -57,8 +57,20 @@ def init_engineer_tools():
     if builtin_tools:
         registry.register_multiple(builtin_tools)
         print(f"✅ engineer 内置工具已注册，共 {len(builtin_tools)} 个")
+
+    def _register_exp_categories():
+        try:
+            from shared.experience import register_tool_category
+            for tname in registry.list_tools():
+                register_tool_category("engineer", tname)
+        except Exception as e:
+            print(f"   ⚠️ engineer 经验类别登记失败: {e}")
     
-    # 2. 初始化 MCP 并注册外部工具
+    # 2. 初始化 MCP 并注册外部工具（评测/隔离运行可通过环境变量关闭，避免外部依赖）
+    if str(__import__("os").getenv("SOLAR_DISABLE_ENGINEER_MCP", "0")).lower() in ("1", "true", "on", "yes"):
+        print("ℹ️ 已通过 SOLAR_DISABLE_ENGINEER_MCP 跳过 engineer MCP 外部工具")
+        _register_exp_categories()
+        return registry
     print("\n🔌 正在连接 MCP Server...")
     mcp_manager = init_mcp_tools()
     mcp_tools = get_mcp_tools()
@@ -86,7 +98,7 @@ def init_engineer_tools():
     
     if mcp_tools:
         print(f"✅ MCP 外部工具已注册，共 {len(mcp_tools)} 个")
-    
+    _register_exp_categories()
     return registry
 
 

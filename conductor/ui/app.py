@@ -204,26 +204,14 @@ def get_agent_status() -> Dict[str, Any]:
 
 def start_agent(agent_name: str) -> bool:
     """启动子Agent"""
-    from conductor.agent_launcher import get_agent_launcher
-    launcher = get_agent_launcher()
-    success = launcher.start_agent(agent_name)
-    if success:
-        ui.notify(f"✅ {agent_name} 启动成功", type="positive")
-    else:
-        ui.notify(f"❌ {agent_name} 启动失败", type="negative")
-    return success
+    ui.notify(f"ℹ️ 请通过 launch.py 启动 {agent_name}", type="info")
+    return False
 
 
 def stop_agent(agent_name: str) -> bool:
     """停止子Agent"""
-    from conductor.agent_launcher import get_agent_launcher
-    launcher = get_agent_launcher()
-    success = launcher.stop_agent(agent_name)
-    if success:
-        ui.notify(f"🛑 {agent_name} 已停止", type="positive")
-    else:
-        ui.notify(f"❌ {agent_name} 停止失败", type="negative")
-    return success
+    ui.notify(f"ℹ️ 请通过 launch.py 停止 {agent_name}", type="info")
+    return False
 
 
 # ========== 记忆操作 ==========

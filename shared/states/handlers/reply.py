@@ -7,7 +7,7 @@ from creator.utils import log_with_timestamp as log
 
 async def handle_reply(agent, task, data: Dict) -> Dict[str, Any]:
     """处理 reply 状态 - 任务完成，返回结果"""
-    content = data.get("content")
+    content = (data.get("content") or data.get("response") or data.get("answer") or data.get("text"))
 
     log(agent.name, "INFO", f"📝 reply 收到: {content[:50] if content else 'None'}")
 

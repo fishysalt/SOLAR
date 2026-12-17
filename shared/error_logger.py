@@ -1,10 +1,11 @@
-"""错误日志管理器 - 统一错误记录和索引"""
+"""错误日志管理器 - 统一错误记录和索引（自进化闭环的入口）"""
+import hashlib
 import json
 import os
 import time
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, Any, Optional, List  # ← 添加这行
+from typing import Dict, Any, Optional, List
 import threading
 
 class ErrorLogger:
@@ -25,9 +26,12 @@ class ErrorLogger:
         if self._initialized:
             return
         self._initialized = True
-        self.error_dir = Path(__file__).parent / "errors"
+        # 允许用 SOLAR_ERROR_DIR 隔离实验运行时的错误日志
+        error_dir = os.getenv("SOLAR_ERROR_DIR")
+        self.error_dir = Path(error_dir) if error_dir else (Path(__file__).parent / "errors")
         self.error_dir.mkdir(parents=True, exist_ok=True)
         self.index_file = self.error_dir / "index.json"
+        self._io_lock = threading.RLock()
         self._load_index()
     
     def _load_index(self):
@@ -51,7 +55,30 @@ class ErrorLogger:
         self.index["total"] += 1
         return f"{agent}_error_{self.index['total']:03d}"
     
-    def log_error(self, agent: str, original_task: str, error_info: Dict[str, Any]) -> str:
+    @staticmethod
+    def fingerprint(agent: str, error_info: Dict[str, Any]) -> str:
+        """错误指纹：用于去重与复发率统计。"""
+        raw = json.dumps(
+            {
+                "agent": agent,
+                "type": error_info.get("type", ""),
+                "tool": error_info.get("tool", ""),
+                "message": str(error_info.get("message", ""))[:300],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+    def log_error(
+        self,
+        agent: str,
+        original_task: str,
+        error_info: Dict[str, Any],
+        task_id: str = "",
+        context_extra: Optional[Dict[str, Any]] = None,
+        source_file: str = "",
+    ) -> str:
         """
         记录错误日志
         
@@ -63,38 +90,50 @@ class ErrorLogger:
         Returns:
             error_id: 错误 ID，用于后续引用
         """
-        error_id = self._generate_error_id(agent)
+        with self._io_lock:
+            # 多进程共享同一错误目录：写入前重新加载索引，避免覆盖其他进程写入的记录
+            self._load_index()
+            error_id = self._generate_error_id(agent)
         timestamp = datetime.now().isoformat()
+        fp = self.fingerprint(agent, error_info)
         
         error_log = {
             "error_id": error_id,
             "timestamp": timestamp,
             "agent": agent,
+            "task_id": task_id,
             "original_task": original_task,
             "error": error_info,
+            "fingerprint": fp,
+            "source_file": source_file,
             "context": {
                 "tool_calls_history": [],
                 "iteration": 0,
-                "max_iterations": 20
+                "max_iterations": 20,
+                **(context_extra or {}),
             },
-            "status": "open"
+            "status": "open",
+            "repair": None,
         }
         
         # 保存错误日志文件
-        filepath = self.error_dir / f"{error_id}.json"
-        with open(filepath, 'w', encoding='utf-8') as f:
-            json.dump(error_log, f, ensure_ascii=False, indent=2)
-        
-        # 更新索引
-        self.index["errors"].append({
-            "error_id": error_id,
-            "timestamp": timestamp,
-            "agent": agent,
-            "status": "open",
-            "file": f"{error_id}.json"
-        })
-        self._save_index()
-        
+        with self._io_lock:
+            filepath = self.error_dir / f"{error_id}.json"
+            with open(filepath, 'w', encoding='utf-8') as f:
+                json.dump(error_log, f, ensure_ascii=False, indent=2)
+
+            # 更新索引
+            self.index["errors"].append({
+                "error_id": error_id,
+                "timestamp": timestamp,
+                "agent": agent,
+                "task_id": task_id,
+                "fingerprint": fp,
+                "status": "open",
+                "file": f"{error_id}.json"
+            })
+            self._save_index()
+
         return error_id
     
     def get_error(self, error_id: str) -> Optional[Dict[str, Any]]:
@@ -160,6 +199,39 @@ class ErrorLogger:
         if agent:
             return [e for e in self.index["errors"] if e["status"] == "open" and e["agent"] == agent]
         return [e for e in self.index["errors"] if e["status"] == "open"]
+
+    def list_errors(self, agent: str = None, status: str = None, limit: int = 100) -> List[Dict]:
+        with self._io_lock:
+            items = list(self.index.get("errors", []))
+        out = []
+        for e in items:
+            if agent and e.get("agent") != agent:
+                continue
+            if status and e.get("status") != status:
+                continue
+            out.append(e)
+        return out[-limit:]
+
+    def update_repair(self, error_id: str, repair: Dict[str, Any], status: str = None) -> bool:
+        """记录修复尝试/验证结果。"""
+        with self._io_lock:
+            self._load_index()
+            log = self.get_error(error_id)
+            if not log:
+                return False
+            log.setdefault("repair_attempts", []).append(repair)
+            if status:
+                log["status"] = status
+            filepath = self.error_dir / f"{error_id}.json"
+            with open(filepath, "w", encoding="utf-8") as f:
+                json.dump(log, f, ensure_ascii=False, indent=2)
+            for entry in self.index.get("errors", []):
+                if entry.get("error_id") == error_id:
+                    if status:
+                        entry["status"] = status
+                    break
+            self._save_index()
+            return True
     
     def get_error_path(self, error_id: str) -> str:
         """获取错误日志文件路径（供主 Agent 返回给用户）"""

@@ -15,9 +15,8 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List
 from datetime import datetime
 from enum import Enum
-from openai import OpenAI
+from langfuse.openai import openai
 from .safety import safe_process, SAFETY_REJECT_MESSAGE, set_llm_func_for_safety
-from .core.message_bus import get_message_bus, Message
 from .core.file_transfer import get_file_transfer
 from .memory.agent_memory import AgentMemory
 from .memory.memory_store import MemoryStore
@@ -26,6 +25,7 @@ from .utils import log_with_timestamp
 from .agent_registry import get_agent_registry
 from shared.states import get_state_registry  # ✅ 新增：导入状态注册器
 from shared.states.handlers.common import TaskStatus
+from shared.config import apply_mysql_override
 
 # ========== 任务数据模型 ==========
 #改为从公共模块导入
@@ -91,10 +91,9 @@ class ConductorAgent:
         if config_path is None:
             config_path = Path(__file__).parent / "config.yaml"
         self.config = self._load_config(config_path)
+        self.config = apply_mysql_override(self.config, self.name)
         self.sub_agents = self.config.get("sub_agents", [])
         self.registry = get_agent_registry()
-        self.bus = get_message_bus()
-        self.bus.subscribe(self.name, self._on_message)
         self.file_transfer = get_file_transfer()
         mysql_config = self.config.get("memory", {}).get("mysql", {})
         self.rag_manager = RAGManager(mysql_config)
@@ -102,7 +101,7 @@ class ConductorAgent:
         if not self.llm_config.validate():
             log_with_timestamp(self.name, "WARNING", "LLM API Key 未配置")
 
-        self.client = OpenAI(**self.llm_config.get_openai_kwargs())
+        self.client = openai.OpenAI(**self.llm_config.get_openai_kwargs())
         self.model = self.llm_config.model
         self.temperature = self.llm_config.temperature
         set_llm_func_for_safety(self._call_llm_sync)
@@ -148,6 +147,10 @@ class ConductorAgent:
 
     # ========== 过程消息回调 ==========
 
+    def log(self, agent_name: str, level: str, message: str, error: bool = False):
+        """兼容 shared.states.handlers 的日志接口。"""
+        log_with_timestamp(agent_name, level, message, error=error)
+
     def set_process_callback(self, callback):
         self._process_callback = callback
         log_with_timestamp(self.name, "INFO", "📡 过程消息回调已注册")
@@ -176,9 +179,6 @@ class ConductorAgent:
             "communication": {"timeout": 60},
             "memory": {"summary_limit": 3}
         }
-
-    def _on_message(self, message: Message):
-        log_with_timestamp(self.name, "INFO", f"收到消息: {message.msg_type}")
 
     def _generate_task_id(self) -> str:
         import random
@@ -230,22 +230,36 @@ class ConductorAgent:
         instruction = processed_instruction
         task = Task(task_id, user_id, instruction)
 
-        recent_summaries = self.store.get_recent_summaries_sync(user_id, limit=3)
-        long_term_info = self._search_long_term_memory(user_id, instruction, limit=10)
-        useful_info = self._extract_useful_info_v2(
-            recent_summaries=recent_summaries,
-            long_term_memories=long_term_info,
-            instruction=instruction
-        )
-        rag_context = self._get_rag_context(instruction)
+        # ===== 已停用（保留原函数/旧数据表，未来评估或记忆转换可能复用）=====
+        # 原任务创建时的 LLM 摘要筛选与旧 RAG 经验注入；改由 shared.experience 算法经验线处理。
+        # recent_summaries = self.store.get_recent_summaries_sync(user_id, limit=3)
+        # long_term_info = self._search_long_term_memory(user_id, instruction, limit=10)
+        # useful_info = self._extract_useful_info_v2(
+        #     recent_summaries=recent_summaries,
+        #     long_term_memories=long_term_info,
+        #     instruction=instruction
+        # )
+        # rag_context = self._get_rag_context(instruction)
 
         permanent_prompt = self.memory.get_permanent_prompt()
         task.isolated_memory = [
             {"role": "system", "content": permanent_prompt},
-            {"role": "system", "content": useful_info if useful_info else "无历史参考信息"},
-            {"role": "system", "content": rag_context if rag_context else "无历史经验参考"},
             {"role": "user", "content": instruction}
         ]
+        try:
+            from evolution.experience import get_lessons, format_lessons_block
+
+            block = format_lessons_block(get_lessons(self.name, instruction, limit=3))
+            if block:
+                task.isolated_memory.insert(max(0, len(task.isolated_memory) - 1), {"role": "system", "content": block})
+        except Exception:
+            pass
+        # 新经验线：按能力类别自动检索历史经验（算法检索，无 LLM 调用）
+        try:
+            from shared.experience import safe_append_experience_context
+            safe_append_experience_context(self, task)
+        except Exception:
+            pass
         self.store.save_task_memory(task.task_id, task.isolated_memory)
 
         with self._task_lock:
@@ -409,6 +423,16 @@ class ConductorAgent:
     def _get_rag_context_keyword(self, instruction: str) -> str:
         # 原有的关键词匹配实现（从旧版恢复）
         try:
+            from evolution.experience import search_agent_rag
+
+            hits = search_agent_rag(self.rag_manager, self.name, instruction, limit=5)
+            if hits:
+                lines = ["【历史工作经验参考】"]
+                for exp in hits:
+                    summary = (exp.get('summary') or '')[:180]
+                    lines.append(f"- [{exp.get('category', '')}] {summary}")
+                return "\n".join(lines)
+
             keywords = self._extract_keywords(instruction)
             categories = self.rag_manager.get_all_categories(self.name)
             if not categories:
@@ -424,7 +448,7 @@ class ConductorAgent:
                     break
 
             if not matched_category:
-                matched_category = categories[0].category if categories else ""
+                return ""
 
             experiences = self.rag_manager.get_experiences(
                 agent_name=self.name,
@@ -482,7 +506,7 @@ class ConductorAgent:
             model=self.model,
             messages=[{"role": "user", "content": prompt}],
             temperature=temperature,
-            max_tokens=500
+            max_tokens=1500
         )
         return response.choices[0].message.content
 
@@ -495,7 +519,7 @@ class ConductorAgent:
                     {"role": "user", "content": user_prompt}
                 ],
                 temperature=0.3,
-                max_tokens=600
+                max_tokens=2000
             )
 
         with concurrent.futures.ThreadPoolExecutor() as executor:
@@ -650,11 +674,49 @@ class ConductorAgent:
             if task.iteration_count >= task.max_iterations and task.status not in [TaskStatus.COMPLETED, TaskStatus.AWAITING_CONFIRMATION]:
                 task.error = f"达到最大迭代次数 ({task.max_iterations})"
                 self._update_task_status(task_id, TaskStatus.FAILED)
+                try:
+                    from shared.experience import safe_finalize_task_experience
+                    safe_finalize_task_experience(self, task, False)
+                except Exception:
+                    pass
+                try:
+                    from evolution.recorder import record_error
+                    record_error(
+                        agent=self.name,
+                        original_task=task.instruction,
+                        error_type="max_iterations",
+                        message=task.error,
+                        task_id=task.task_id,
+                        user_id=task.user_id,
+                        context={"iteration": task.iteration_count, "state_path": list(task.state_path)},
+                        source_file=__file__,
+                    )
+                except Exception:
+                    pass
 
         except Exception as e:
             log_with_timestamp(self.name, "ERROR", f"任务执行异常: {task_id} - {e}", error=True)
             self._update_task_status(task_id, TaskStatus.FAILED)
             task.error = str(e)
+            try:
+                from shared.experience import safe_finalize_task_experience
+                safe_finalize_task_experience(self, task, False)
+            except Exception:
+                pass
+            try:
+                from evolution.recorder import record_error, format_exception
+                record_error(
+                    agent=self.name,
+                    original_task=task.instruction,
+                    error_type="task_exception",
+                    message=str(e),
+                    task_id=task.task_id,
+                    user_id=task.user_id,
+                    context={"traceback": format_exception(e)},
+                    source_file=__file__,
+                )
+            except Exception:
+                pass
             import traceback
             traceback.print_exc()
 
@@ -662,10 +724,14 @@ class ConductorAgent:
         """LLM 决定下一个状态（使用动态状态列表）"""
         memory_text = self._format_memory(task.isolated_memory)
         states_desc = self._build_states_description(task.level)
+        tools_summary = self.tools.get_tools_summary() if self.tools else "（当前没有可用工具）"
 
         user_prompt = f"""{memory_text}
 
 {states_desc}
+
+【可用工具】（call_tool 时 data={{"tool_name": "...", "args": {{...}}}}）
+{tools_summary}
 
 【任务要求】
 请根据当前任务状态，从上述可用状态中选择最合适的下一步状态。
@@ -674,6 +740,9 @@ class ConductorAgent:
 1. 你是在直接回复用户
 2. data 中必须包含 content 字段，内容是给用户的回复
 3. 回复内容要自然、有用
+
+选择 call_agent 时：data 必须包含 agent_name（creator / scavenger / engineer）和 instruction。
+当子 Agent 返回结果后，你可以继续选择 reply 汇总结果，或继续其他步骤。
 
 只返回JSON，不要其他内容。"""
 
@@ -684,7 +753,8 @@ class ConductorAgent:
 2. 如果需要调用子Agent，选择 call_agent，data 中包含 agent_name 和 instruction
 3. 如果需要调用本地工具，选择 call_tool，data 中包含 tool_name 和 args
 4. 如果需要回复用户，选择 reply，data 中必须包含 content
-5. 如果用户确认结束，选择 complete
+5. 只有用户确认结束时才选择 complete
+6. 任务已经成功完成时优先 reply 给出结果
 
 只返回JSON。"""
 
@@ -748,7 +818,7 @@ class ConductorAgent:
             return
 
         # 更新执行计数
-        self.states.update_state_execution(state_id)
+        self.states.update_state_execution(state_id, self.name)
 
         task.state_path.append(state_id)
         try:
@@ -763,11 +833,104 @@ class ConductorAgent:
         from shared.states.handlers.complete import handle_complete
         return await handle_complete(self, task, data)
 
+    async def handle_callback(
+        self,
+        task_id: str,
+        subtask_id: str = "",
+        status: str = "",
+        result: Optional[str] = None,
+        error: Optional[str] = None,
+        output_files: Optional[List[str]] = None,
+    ) -> bool:
+        """接收子 Agent 的异步回调（兼容 /api/callback）。"""
+        task = self._get_task(task_id)
+        if not task:
+            log_with_timestamp(self.name, "WARNING", f"收到未知任务的回调: {task_id}")
+            return False
+        payload = result if result is not None else (error or status)
+        with self._task_lock:
+            task.isolated_memory.append({
+                "role": "sub_agent_callback",
+                "content": f"[{subtask_id or 'callback'}] status={status} result={payload}",
+            })
+            task.updated_at = datetime.now()
+        if status in ("failed", "error"):
+            try:
+                from evolution.recorder import record_error
+                record_error(
+                    agent=self.name,
+                    original_task=task.instruction,
+                    error_type="sub_agent_callback_failed",
+                    message=error or "子 Agent 回调失败",
+                    task_id=task.task_id,
+                    user_id=task.user_id,
+                    context={"subtask_id": subtask_id, "status": status},
+                    source_file=__file__,
+                )
+            except Exception:
+                pass
+        log_with_timestamp(self.name, "INFO", f"📥 回调已处理: {task_id} status={status}")
+        return True
+
+    async def _finalize_task(self, task: Task, success: bool, message: str = None, error: str = None) -> Dict[str, Any]:
+        """统一完结（失败状态处理器会调用到这里）。"""
+        if success:
+            self._update_task_status(task.task_id, TaskStatus.COMPLETED)
+            if message:
+                task.final_result = message
+            log_with_timestamp(self.name, "INFO", f"✅ 任务完成: {task.task_id}")
+        else:
+            self._update_task_status(task.task_id, TaskStatus.FAILED)
+            task.error = error or task.error or "未知错误"
+            log_with_timestamp(self.name, "WARNING", f"❌ 任务失败: {task.task_id} - {task.error}")
+        if task.completed_at is None:
+            task.completed_at = datetime.now()
+
+        try:
+            from evolution.recorder import record_error
+
+            if not success and not getattr(task, "error_recorded", False):
+                record_error(
+                    agent=self.name,
+                    original_task=task.instruction,
+                    error_type="task_failed",
+                    message=task.error or error or "未知错误",
+                    task_id=task.task_id,
+                    user_id=task.user_id,
+                    context={"iteration": task.iteration_count, "state_path": list(task.state_path)},
+                    source_file=__file__,
+                )
+                task.error_recorded = True
+        except Exception:
+            pass
+
+        try:
+            await self._save_task_memory(task)
+            # 已停用（保留旧函数/旧表）：原 LLM RAG 经验写入由 shared.experience 替代
+            # await self._save_rag_experience(task)
+            self.store.delete_task_memory(task.task_id)
+        except Exception as e:
+            log_with_timestamp(self.name, "WARNING", f"任务簿记失败: {e}")
+
+        if success:
+            return {
+                "status": "success",
+                "message": message or task.final_result or "任务完成",
+                "task_id": task.task_id,
+            }
+        return {"status": "failed", "error": task.error or error or "未知错误", "task_id": task.task_id}
+
     # _handle_reply 不再需要单独存在，因为 _execute_state 会动态调用 shared.states.handlers.conductor_reply
 
     # ========== 任务存储（保留） ==========
 
     async def _save_task_memory(self, task: Task):
+        # 新经验线：任务段结束记录经验 + 回填注入经验战绩（幂等）
+        try:
+            from shared.experience import safe_finalize_task_experience
+            safe_finalize_task_experience(self, task, task.status == TaskStatus.COMPLETED)
+        except Exception:
+            pass
         self.store.save_raw_memory(
             task_id=task.task_id,
             user_id=task.user_id,
@@ -780,20 +943,21 @@ class ConductorAgent:
             completed_at=task.completed_at
         )
 
-        summary_data = await self._generate_task_summary(task)
-        self.store.save_summary_memory(
-            task_id=task.task_id,
-            user_id=task.user_id,
-            summary=summary_data.get("summary", ""),
-            key_points=summary_data.get("key_points", []),
-            lessons_learned=summary_data.get("lessons_learned", ""),
-            useful_tools_used=summary_data.get("useful_tools_used", []),
-            instruction_preview=task.instruction[:200],
-            result_preview=task.final_result[:200] if task.final_result else "",
-            tags=summary_data.get("tags", []),
-            importance_score=summary_data.get("importance_score", 0.5),
-            completed_at=task.completed_at
-        )
+        # ===== 已停用（保留原函数/旧表，未来评估或记忆转换可能复用）：LLM 任务摘要 + 旧 RAG =====
+        # summary_data = await self._generate_task_summary(task)
+        # self.store.save_summary_memory(
+        #     task_id=task.task_id,
+        #     user_id=task.user_id,
+        #     summary=summary_data.get("summary", ""),
+        #     key_points=summary_data.get("key_points", []),
+        #     lessons_learned=summary_data.get("lessons_learned", ""),
+        #     useful_tools_used=summary_data.get("useful_tools_used", []),
+        #     instruction_preview=task.instruction[:200],
+        #     result_preview=task.final_result[:200] if task.final_result else "",
+        #     tags=summary_data.get("tags", []),
+        #     importance_score=summary_data.get("importance_score", 0.5),
+        #     completed_at=task.completed_at
+        # )
 
         log_with_timestamp(self.name, "INFO", f"💾 任务记忆已存储: {task.task_id}")
 
