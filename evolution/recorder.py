@@ -21,7 +21,11 @@ def evolution_enabled() -> bool:
 
 
 def auto_repair_enabled() -> bool:
-    return evolution_enabled() and str(os.getenv("SOLAR_DISABLE_AUTO_REPAIR", "0")).lower() not in ("1", "true", "on")
+    # 旧的异步 /api/repair 自动派单已由 shared.selfheal 自动失败拦截替代；
+    # 仅在显式开启兼容开关时保留旧行为，避免与新自愈线重复处理。
+    if str(os.getenv("SOLAR_DISABLE_AUTO_REPAIR", "0")).lower() in ("1", "true", "on"):
+        return False
+    return str(os.getenv("SOLAR_ENABLE_LEGACY_REPAIR_DISPATCH", "0")).lower() in ("1", "true", "on", "yes")
 
 
 def engineer_api_url() -> str:

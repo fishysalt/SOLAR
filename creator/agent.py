@@ -558,8 +558,33 @@ class CreatorAgent:
     def submit_task(self, user_id: str, instruction: str) -> str:
         task = self._create_task(user_id, instruction)
         log(self.name, "INFO", f"📋 任务已提交: {task.task_id}")
-        asyncio.create_task(self._execute_task(task.task_id))
+        asyncio.create_task(self._run_submitted_task(task.task_id, task))
         return task.task_id
+
+    async def _run_submitted_task(self, task_id: str, task=None):
+        result = await self._execute_task(task_id)
+        if task is None:
+            task = self._get_task(task_id)
+        if task is not None:
+            try:
+                from shared.selfheal import recovery
+                recovery.finish_task_checkpoint(self.name, task)
+            except Exception:
+                pass
+            try:
+                from shared.selfheal.service import finalize_subagent_result
+                result = await finalize_subagent_result(self, task, result)
+            except Exception:
+                pass
+            try:
+                with self._task_lock:
+                    cur = self._tasks.get(task_id)
+                    if cur is not None and cur is not task:
+                        cur.status = task.status
+                        cur.final_result = task.final_result
+                        cur.error = task.error
+            except Exception:
+                pass
 
     # ========== 核心：处理任务（creator调用） ==========
 
@@ -570,7 +595,11 @@ class CreatorAgent:
         task_id: str = None,
         subtask_id: str = "",
         callback_url: str = None,
-        user_id: str = "default"
+        user_id: str = "default",
+        skip_heal: bool = False,
+        attempt_no: int = 1,
+        repair_id: str = "",
+        async_mode: bool = False,
     ) -> Dict[str, Any]:
         if not task_id:
             task_id = self._generate_task_id()
@@ -592,6 +621,10 @@ class CreatorAgent:
         task = self._create_task_with_id(task_id, user_id, instruction)
         task.subtask_id = subtask_id
         task.callback_url = callback_url
+        task.skip_heal = bool(skip_heal)
+        task.attempt_no = int(attempt_no or 1)
+        task.repair_id = repair_id
+        task.async_mode = bool(async_mode)
 
         self.memory.add_short_term("user", instruction)
         if local_files:
@@ -603,23 +636,29 @@ class CreatorAgent:
 
         result = await self._execute_task(task_id)
 
+        try:
+            from shared.selfheal import recovery
+            recovery.finish_task_checkpoint(self.name, task)
+        except Exception:
+            pass
+        # 失败自动交 Engineer 内部消化（skip_heal 的重试请求只把原始结果交回 Engineer）
+        try:
+            from shared.selfheal.service import finalize_subagent_result
+            result = await finalize_subagent_result(self, task, result, skip_heal=skip_heal)
+        except Exception as e:
+            log(self.name, "WARNING", f"失败自愈收尾异常: {e}")
+
         after_files = set(self._list_output_files())
         new_files = list(after_files - before_files)
 
         if result.get("status") == "success":
             result["output_files"] = new_files
         result["task_id"] = task_id
-        try:
-            from shared.experience import safe_finalize_task_experience, extract_used_categories
-            safe_finalize_task_experience(self, task, result.get("status") == "success")
-            result["used_categories"] = extract_used_categories(self.name, task)
-        except Exception:
-            result.setdefault("used_categories", [])
 
-        self.memory.add_short_term("assistant", result.get("message", ""))
+        self.memory.add_short_term("assistant", result.get("message", "") or result.get("error", ""))
 
         # ========== 发送回调 ==========
-        if callback_url and task_id:
+        if callback_url and task_id and not async_mode:
             status = result.get("status", "error")
             if status == "success":
                 await send_callback(
@@ -653,6 +692,11 @@ class CreatorAgent:
 
         self._update_task_status(task_id, TaskStatus.RUNNING)
         self._emit_process(f"\u25b6\ufe0f 执行任务: {task_id[:12]}...", "\U0001f680")
+        try:
+            from shared.selfheal import recovery
+            recovery.save_task_checkpoint(self.name, task)
+        except Exception:
+            pass
 
         # ========== Langfuse Root Span: 一个任务一棵 trace 树 ==========
         #  所有 LLM 调用（langfuse.openai）和工具调用（trace_tool_call）
@@ -711,6 +755,12 @@ class CreatorAgent:
                             _root_span.update(output=str(result)[:500], level="DEFAULT")
                             return result
 
+                        try:
+                            from shared.selfheal import recovery
+                            recovery.save_task_checkpoint(self.name, task)
+                        except Exception:
+                            pass
+
                         # 4. 检查是否应该结束循环
                         if task.status in [TaskStatus.COMPLETED, TaskStatus.FAILED]:
                             break
@@ -734,6 +784,71 @@ class CreatorAgent:
                 # 如果循环结束但没有返回结果（理论上不会发生）
                 _root_span.update(output="unexpected end", level="ERROR", status_message="no result")
                 return {"status": "failed", "error": "任务执行结束但未返回结果"}
+
+    async def resume_interrupted_tasks(self) -> int:
+        """启动时从检查点恢复断电/热补丁中断的任务（从最后一次输出继续）。"""
+        from shared.selfheal import recovery
+        if str(os.getenv("SOLAR_DISABLE_RECOVERY", "0")).lower() in ("1", "true", "on", "yes"):
+            return 0
+        try:
+            rows = recovery.list_resumable(self.name)
+        except Exception:
+            return 0
+        resumed = 0
+        for r in rows:
+            task_id = r["task_id"]
+            if task_id in self._tasks:
+                continue
+            try:
+                row = r["row"]
+                extra = r.get("extra") or {}
+                task = Task(task_id, row.get("user_id") or "default", row.get("instruction") or "")
+                task.status = TaskStatus.RUNNING
+                task.isolated_memory = list(r.get("isolated_memory") or [])
+                task.state_path = list(r.get("state_path") or [])
+                task.iteration_count = int(row.get("iteration_count") or 0)
+                task.level = int(row.get("level") or 1)
+                task.attempt_no = int(row.get("attempt_no") or 1)
+                task.skip_heal = bool(extra.get("skip_heal", False)) if isinstance(extra, dict) else False
+                task.async_mode = bool(extra.get("async_mode", False)) if isinstance(extra, dict) else False
+                task.subtask_id = row.get("subtask_id") or ""
+                task.callback_url = row.get("callback_url") or None
+                with self._task_lock:
+                    self._tasks[task_id] = task
+                asyncio.create_task(self._resume_one(task_id))
+                resumed += 1
+            except Exception:
+                continue
+        return resumed
+
+    async def _resume_one(self, task_id: str):
+        try:
+            task = self._get_task(task_id)
+            result = await self._execute_task(task_id)
+            if task is not None:
+                try:
+                    from shared.selfheal.service import finalize_subagent_result
+                    result = await finalize_subagent_result(self, task, result, skip_heal=bool(getattr(task, "skip_heal", False)))
+                except Exception:
+                    pass
+                try:
+                    from shared.selfheal import recovery
+                    recovery.finish_task_checkpoint(self.name, task)
+                except Exception:
+                    pass
+                if getattr(task, "async_mode", False):
+                    try:
+                        from shared.async_comm import deliver_async_result
+                        await deliver_async_result(
+                            self, task_id, result,
+                            callback_url=getattr(task, "callback_url", None),
+                            subtask_id=getattr(task, "subtask_id", ""),
+                        )
+                    except Exception:
+                        pass
+            log(self.name, "INFO", f"🔁 恢复任务完成: {task_id} status={result.get('status') if isinstance(result, dict) else '?'}")
+        except Exception as e:
+            log(self.name, "ERROR", f"恢复任务异常: {task_id} - {e}", error=True)
 
     async def _decide_next_state(self, task: Task) -> Optional[Dict[str, Any]]:
         memory_text = self._format_memory(task.isolated_memory)

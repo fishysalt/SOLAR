@@ -3,6 +3,7 @@
 """scavenger Agent HTTP API - 供 Conductor 调用"""
 
 import sys
+import asyncio
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -27,6 +28,10 @@ class TaskRequestV2(TaskRequest):
     subtask_id: Optional[str] = ""
     callback_url: Optional[str] = None
     user_id: Optional[str] = "default"
+    attempt_no: Optional[int] = 1
+    skip_heal: Optional[bool] = False
+    repair_id: Optional[str] = ""
+    async_mode: Optional[bool] = False
 
 
 class TaskCancelRequest(BaseModel):
@@ -86,13 +91,31 @@ async def get_status():
 async def handle_task(request: TaskRequestV2):
     try:
         scavenger = get_scavenger_instance()
+        if request.async_mode:
+            from shared.async_comm import submit_agent_task_async
+            return await submit_agent_task_async(
+                scavenger,
+                instruction=request.instruction,
+                input_files=request.input_files or [],
+                task_id=request.task_id,
+                subtask_id=request.subtask_id or "",
+                callback_url=request.callback_url,
+                user_id=request.user_id or "default",
+                skip_heal=bool(request.skip_heal),
+                attempt_no=int(request.attempt_no or 1),
+                repair_id=request.repair_id or "",
+            )
         result = await scavenger.handle_task(
             instruction=request.instruction,
             input_files=request.input_files,
             task_id=request.task_id,
             subtask_id=request.subtask_id or "",
             callback_url=request.callback_url,
-            user_id=request.user_id or "default"
+            user_id=request.user_id or "default",
+            skip_heal=bool(request.skip_heal),
+            attempt_no=int(request.attempt_no or 1),
+            repair_id=request.repair_id or "",
+            async_mode=False,
         )
         return result
     except Exception as e:
@@ -106,6 +129,16 @@ async def handle_task(request: TaskRequestV2):
 @app.get("/api/health")
 async def health_check():
     return {"status": "ok", "agent": "scavenger"}
+
+
+@app.on_event("startup")
+async def _resume_on_startup():
+    try:
+        scav = get_scavenger_instance()
+        if hasattr(scav, "resume_interrupted_tasks"):
+            asyncio.create_task(scav.resume_interrupted_tasks())
+    except Exception:
+        pass
 
 
 @app.post("/api/task/cancel")

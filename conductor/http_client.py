@@ -72,7 +72,8 @@ class AgentHTTPClient:
         print(f"🔵 [HTTP] 指令: {instruction[:100]}...")
         
         try:
-            timeout = aiohttp.ClientTimeout(total=180, connect=30)
+            import os as _os
+            timeout = aiohttp.ClientTimeout(total=float(_os.getenv("SOLAR_CALL_AGENT_TIMEOUT", "600")), connect=30)
             async with session.post(url, json=payload, timeout=timeout) as resp:
                 if resp.status == 200:
                     result = await resp.json()

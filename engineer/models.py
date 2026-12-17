@@ -72,6 +72,14 @@ class Task:
     # ========== 任务独立记忆 ==========
     isolated_memory: List[Dict[str, str]] = field(default_factory=list)
 
+    # ========== 统一状态机字段 ==========
+    level: int = 1
+    state_path: List[str] = field(default_factory=list)
+    tool_events: List[Dict[str, Any]] = field(default_factory=list)
+    attempt_no: int = 1
+    heal_context: Optional[Dict[str, Any]] = None
+    skip_heal: bool = False
+
     # ========== 回调信息 ==========
     subtask_id: str = ""
     callback_url: Optional[str] = None
@@ -89,7 +97,8 @@ class Task:
             "updated_at": self.updated_at.isoformat(),
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
             "progress": self._calculate_progress(),
-            "iteration": self.iteration_count
+            "iteration": self.iteration_count,
+            "state_path": self.state_path,
         }
 
     def _calculate_progress(self) -> int:

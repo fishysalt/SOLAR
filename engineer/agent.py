@@ -3,6 +3,9 @@
 import json
 import sys
 import time
+import os
+import uuid
+import re
 import asyncio
 import threading
 import concurrent.futures
@@ -126,6 +129,19 @@ class EngineerAgent:
         self.tools = get_tool_registry()
         init_engineer_tools()
 
+        # ========== 统一状态机（与其他子 Agent 同构） ==========
+        try:
+            from shared.states import get_state_registry
+            from shared.selfheal.states import ensure_engineer_states
+            ensure_engineer_states(self.mysql_config)
+            self.states = get_state_registry()
+            self.states.init_mysql(self.mysql_config)
+            state_count = self.states.load_states_for_agent(self.name)
+            print(f"[engineer] 已加载 {state_count} 个状态（统一状态机）")
+        except Exception as e:
+            print(f"[engineer] 状态机初始化失败: {e}")
+            self.states = None
+
         # ========== 数据目录 ==========
         self.input_dir = Path(__file__).parent / "data" / "input"
         self.output_dir = Path(__file__).parent / "data" / "output"
@@ -180,58 +196,6 @@ class EngineerAgent:
                 task.status = status
                 task.updated_at = datetime.now()
 
-    def _create_task_with_id(self, task_id: str, user_id: str, instruction: str) -> Task:
-        """
-        使用指定的task_id创建任务（由Conductor传入或UI生成）
-        初始化任务独立记忆
-        """
-        task = Task(task_id=task_id, user_id=user_id, instruction=instruction)
-
-        # ========== 初始化任务独立记忆 ==========
-        try:
-            permanent_prompt = self.memory.get_permanent_prompt()
-            all_messages = self.memory.short_term.get_messages()
-            recent_messages = all_messages[-5:] if len(all_messages) > 5 else all_messages
-
-            isolated = [
-                {"role": "system", "content": permanent_prompt},
-                {"role": "system", "content": "【以下是你执行任务时可以参考的最近对话上下文】"}
-            ]
-
-            for msg in recent_messages:
-                content = msg.get("content", "")
-                if len(content) > 500:
-                    content = content[:500] + "..."
-                isolated.append({
-                    "role": msg.get("role", "user"),
-                    "content": content
-                })
-
-            isolated.append({"role": "user", "content": instruction})
-            task.isolated_memory = isolated
-
-            log(self.name, "INFO", f"📋 任务独立记忆初始化: {len(isolated)} 条")
-
-        except Exception as e:
-            log(self.name, "WARNING", f"独立记忆初始化失败: {e}")
-            task.isolated_memory = [
-                {"role": "system", "content": self.memory.get_permanent_prompt()},
-                {"role": "user", "content": instruction}
-            ]
-
-        try:
-            from shared.experience import safe_append_experience_context
-            safe_append_experience_context(self, task)
-        except Exception:
-            pass
-
-        with self._task_lock:
-            self._tasks[task_id] = task
-
-        return task
-
-    # ========== 任务提交入口（供UI调用） ==========
-
     def submit_task(self, user_id: str, instruction: str) -> str:
         """
         提交任务 - UI调用入口（同步方法）
@@ -257,424 +221,6 @@ class EngineerAgent:
         return task_id
 
     # ========== 核心：处理任务（供Conductor调用） ==========
-
-    async def handle_task(
-        self,
-        instruction: str,
-        input_files: list = None,
-        task_id: str = None,
-        subtask_id: str = "",
-        callback_url: str = None,
-        user_id: str = "default"
-    ) -> Dict[str, Any]:
-        """
-        处理任务 - 由Conductor通过HTTP调用
-        
-        与 submit_task 的区别：
-        - 使用 Conductor 传入的 task_id
-        - 任务完成后发送回调
-        """
-        # 如果没有task_id，使用UI方式（兼容旧调用）
-        if not task_id:
-            task_id = self._generate_task_id()
-            log(self.name, "INFO", f"📥 收到任务（无task_id，自动生成）: {instruction[:50]}...")
-        else:
-            log(self.name, "INFO", f"📥 收到任务: {task_id} | {instruction[:50]}...")
-
-        # 检查是否已被取消
-        if is_task_cancelled(task_id):
-            log(self.name, "INFO", f"⏹️ 任务 {task_id} 已被取消，跳过执行")
-            return {
-                "status": "cancelled",
-                "message": f"任务 {task_id} 已被取消",
-                "task_id": task_id
-            }
-
-        # 记录开始前的文件
-        before_files = set(self._list_output_files())
-
-        # 处理输入文件
-        local_files = self._process_input_files(input_files or [])
-
-        # 创建任务
-        task = self._create_task_with_id(task_id, user_id, instruction)
-        task.subtask_id = subtask_id
-        task.callback_url = callback_url
-
-        # 添加到短期记忆
-        self.memory.add_short_term("user", instruction)
-        if local_files:
-            file_info = f"用户提供了输入文件: {[f.name for f in local_files]}"
-            self.memory.add_short_term("system", file_info)
-
-        # ========== 执行任务（ReAct循环） ==========
-        self._emit_process(f"▶️ 开始执行任务: {task_id[:12]}...", "🚀")
-        self._update_task_status(task_id, TaskStatus.RUNNING)
-
-        result = await self._execute_task(task_id)
-
-        # 检查新文件
-        after_files = set(self._list_output_files())
-        new_files = list(after_files - before_files)
-
-        if result.get("status") == "success":
-            result["output_files"] = new_files
-        result["task_id"] = task_id
-        try:
-            from shared.experience import safe_finalize_task_experience, extract_used_categories
-            safe_finalize_task_experience(self, task, result.get("status") == "success")
-            result["used_categories"] = extract_used_categories(self.name, task)
-        except Exception:
-            result.setdefault("used_categories", [])
-
-        # 添加到短期记忆
-        self.memory.add_short_term("assistant", result.get("message", ""))
-
-        # ========== 发送回调 ==========
-        if callback_url and task_id:
-            status = result.get("status", "error")
-            if status == "success":
-                await send_callback(
-                    callback_url=callback_url,
-                    task_id=task_id,
-                    subtask_id=subtask_id,
-                    status="completed",
-                    result=result.get("message", "任务完成"),
-                    output_files=new_files
-                )
-            elif status == "cancelled":
-                await send_callback(
-                    callback_url=callback_url,
-                    task_id=task_id,
-                    subtask_id=subtask_id,
-                    status="cancelled",
-                    error="用户取消"
-                )
-            else:
-                await send_callback(
-                    callback_url=callback_url,
-                    task_id=task_id,
-                    subtask_id=subtask_id,
-                    status="failed",
-                    error=result.get("error", "未知错误")
-                )
-
-            clear_cancelled_task(task_id)
-
-        log(self.name, "INFO", f"📤 任务完成: {result.get('status')}")
-        return result
-
-    # ========== ReAct 核心循环 ==========
-
-    async def _execute_task(self, task_id: str) -> Dict[str, Any]:
-        """ReAct循环执行任务"""
-        task = self._get_task(task_id)
-        if not task:
-            return {"status": "error", "error": f"任务不存在: {task_id}"}
-
-        try:
-            while task.iteration_count < task.max_iterations:
-                task.iteration_count += 1
-                self._emit_process(f"🔄 迭代 {task.iteration_count}/{task.max_iterations}")
-
-                # 检查取消
-                if is_task_cancelled(task_id):
-                    self._emit_process("⏹️ 任务已取消", "⏹️")
-                    return {"status": "cancelled", "message": "任务被取消"}
-
-                try:
-                    self._emit_process("🧠 思考中...", "🧠")
-                    decision = await self._decide_next_action(task)
-
-                    if decision is None:
-                        return {"status": "error", "error": "无法解析LLM决策"}
-
-                    action = decision.get("action", "unknown")
-
-                    # 发送决策消息
-                    if action == "reply":
-                        content = decision.get("content", "")[:80]
-                        self._emit_process(f"📋 决策: 直接回复 → {content}...", "💬")
-                    elif action == "call_tool":
-                        tool = decision.get("tool_name", "unknown")
-                        self._emit_process(f"📋 决策: 调用工具 {tool}", "🔧")
-                    elif action == "finish":
-                        result = decision.get("result", "")[:50]
-                        self._emit_process(f"📋 决策: 任务完成 ✅ → {result}", "✅")
-                    elif action == "fail":
-                        reason = decision.get("reason", "")[:50]
-                        self._emit_process(f"📋 决策: 任务失败 ❌ → {reason}", "❌")
-                    else:
-                        self._emit_process(f"📋 决策: {action}", "📋")
-
-                except Exception as e:
-                    log(self.name, "ERROR", f"LLM决策异常: {e}", error=True)
-                    return {"status": "error", "error": f"LLM决策异常: {str(e)}"}
-
-                # ========== 处理决策 ==========
-                action = decision.get("action")
-
-                if action == "finish":
-                    if not task.final_result:
-                        task.final_result = decision.get("result", "任务已完成")
-                    self._update_task_status(task_id, TaskStatus.COMPLETED)
-                    task.completed_at = datetime.now()
-                    self._emit_process(f"✅ 任务完成: {task.final_result[:50]}...", "✅")
-                    self._persist_task(task, success=True)
-                    return {"status": "success", "message": task.final_result}
-
-                if action == "fail":
-                    task.error = decision.get("reason", "LLM决定终止任务")
-                    self._update_task_status(task_id, TaskStatus.FAILED)
-                    task.completed_at = datetime.now()
-                    self._emit_process(f"❌ 任务失败: {task.error[:50]}", "❌")
-                    self._record_task_error(task, "engineer_task_failed", task.error)
-                    self._persist_task(task, success=False)
-                    return {"status": "error", "error": task.error}
-
-                if action == "reply":
-                    reply = decision.get("content", "已处理")
-                    self._record_step(task, "reply", decision, reply)
-                    if not task.final_result:
-                        task.final_result = reply
-                    self.memory.add_short_term("assistant", reply)
-                    continue
-
-                if action == "call_tool":
-                    tool_name = decision.get("tool_name")
-                    tool_args = decision.get("args", {})
-
-                    if not tool_name:
-                        task.error = "缺少tool_name"
-                        self._update_task_status(task_id, TaskStatus.FAILED)
-                        return {"status": "error", "error": task.error}
-
-                    # 创建子任务记录
-                    subtask_id = f"{task_id}_sub_{len(task.subtasks)+1:03d}"
-                    subtask = SubTask(
-                        id=subtask_id,
-                        tool_name=tool_name,
-                        instruction=json.dumps(tool_args)[:200]
-                    )
-                    task.subtasks.append(subtask)
-
-                    # 执行工具
-                    subtask.status = SubtaskStatus.RUNNING
-                    subtask.started_at = datetime.now()
-                    self._emit_process(f"🔧 执行工具: {tool_name}", "🔧")
-
-                    try:
-                        t0 = time.time()
-                        result = self.tools.execute(tool_name, **tool_args)
-                        elapsed = time.time() - t0
-                        subtask.status = SubtaskStatus.COMPLETED
-                        subtask.result = result
-                        subtask.completed_at = datetime.now()
-                        self._emit_process(f"✅ 工具 {tool_name} 执行完成", "✅")
-                        _append_engineer_tool_event(
-                            task, tool_name, tool_args, result=str(result),
-                            success=not str(result).lstrip().startswith("❌"),
-                            error="" if not str(result).lstrip().startswith("❌") else str(result),
-                            elapsed=elapsed,
-                        )
-                    except Exception as e:
-                        subtask.status = SubtaskStatus.FAILED
-                        subtask.error = str(e)
-                        subtask.completed_at = datetime.now()
-                        self._emit_process(f"❌ 工具 {tool_name} 失败: {str(e)[:50]}", "❌")
-                        _append_engineer_tool_event(
-                            task, tool_name, tool_args, result="",
-                            success=False, error=str(e), elapsed=0.0,
-                        )
-
-                    task.updated_at = datetime.now()
-                    continue
-
-                # 未知action
-                task.error = f"未知操作: {action}"
-                self._update_task_status(task_id, TaskStatus.FAILED)
-                return {"status": "error", "error": task.error}
-
-            # 达到最大迭代次数
-            task.error = f"达到最大迭代次数 ({task.max_iterations})"
-            self._update_task_status(task_id, TaskStatus.FAILED)
-            task.completed_at = datetime.now()
-            self._record_task_error(task, "max_iterations", task.error)
-            self._persist_task(task, success=False)
-            return {"status": "error", "error": task.error}
-
-        except Exception as e:
-            log(self.name, "ERROR", f"任务执行异常: {task_id} - {e}", error=True)
-            task.error = str(e)
-            task.completed_at = datetime.now()
-            self._update_task_status(task_id, TaskStatus.FAILED)
-            self._record_task_error(task, "task_exception", str(e))
-            return {"status": "error", "error": str(e)}
-
-    # ========== LLM 决策 ==========
-
-    async def _decide_next_action(self, task: Task) -> Optional[Dict[str, Any]]:
-        """LLM决定下一步行动"""
-        prompt = self._build_react_prompt(task)
-
-        # 提取固定记忆
-        permanent_prompt = ""
-        for msg in task.isolated_memory:
-            if msg.get("role") == "system":
-                content = msg.get("content", "")
-                if len(content) > 100 and "【" not in content and "】" not in content:
-                    permanent_prompt = content
-                    break
-
-        if not permanent_prompt:
-            permanent_prompt = self.memory.get_permanent_prompt()
-
-        # 获取可用工具列表
-        tools_summary = self.tools.get_tools_summary() if self.tools.list_tools() else "暂无可用工具"
-
-        def _sync_llm_call():
-            return self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": f"""{permanent_prompt}
-
-你是一个工程师Agent，负责执行任务。你可以调用工具来完成工作。
-
-可用工具：
-{tools_summary}
-
-可用操作：
-1. call_tool: 调用工具执行任务
-2. reply: 直接回复用户（不需要调用工具）
-3. finish: 任务已完成
-4. fail: 任务无法继续
-
-规则：
-- 如果任务很简单，可以直接reply完成
-- 如果需要工具帮助，使用call_tool
-- 每次只做一件事
-- 完成后用finish结束
-- 只返回JSON格式的决策"""},
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=0.3,
-                max_tokens=1800
-            )
-
-        try:
-            with concurrent.futures.ThreadPoolExecutor() as executor:
-                loop = asyncio.get_event_loop()
-                response = await loop.run_in_executor(executor, _sync_llm_call)
-
-            content = response.choices[0].message.content
-            return self._parse_decision(content)
-
-        except Exception as e:
-            log(self.name, "ERROR", f"LLM决策失败: {e}", error=True)
-            return {"action": "fail", "reason": f"LLM调用失败: {str(e)}"}
-
-    def _build_react_prompt(self, task: Task) -> str:
-        """构建ReAct决策提示 - 使用任务独立记忆"""
-        # 提取上下文
-        context_lines = []
-        for msg in task.isolated_memory:
-            role = msg.get("role", "")
-            content = msg.get("content", "")
-            if role == "system":
-                if "【" in content and "】" in content:
-                    context_lines.append(f"[上下文] {content}")
-            elif role == "user":
-                if content != task.instruction:
-                    context_lines.append(f"用户: {content[:100]}")
-            elif role == "assistant":
-                context_lines.append(f"助手: {content[:100]}")
-
-        context_str = "\n".join(context_lines[-3:]) if context_lines else "无历史上下文"
-
-        # 历史步骤
-        history = ""
-        for step in task.reasoning_history[-5:]:
-            history += f"\n步骤 {step['step']}:\n"
-            history += f"  思考: {step.get('reasoning', '')}\n"
-            history += f"  执行: {step.get('action_display', '')}\n"
-            if step.get('result'):
-                history += f"  结果: {str(step['result'])[:100]}\n"
-
-        # 子任务状态
-        subtask_status = ""
-        for st in task.subtasks:
-            status_icon = {
-                SubtaskStatus.PENDING: "⏳",
-                SubtaskStatus.RUNNING: "▶️",
-                SubtaskStatus.WAITING: "⏳",
-                SubtaskStatus.COMPLETED: "✅",
-                SubtaskStatus.FAILED: "❌",
-                SubtaskStatus.CANCELLED: "⏹️"
-            }.get(st.status, "❓")
-            subtask_status += f"\n- {status_icon} {st.tool_name}: {st.instruction[:50]}"
-            if st.result:
-                subtask_status += f" → {str(st.result)[:50]}"
-
-        return f"""【任务】
-{task.instruction}
-
-【历史上下文】
-{context_str}
-
-【已完成步骤】
-{history or "还没有完成任何步骤"}
-
-【工具执行记录】
-{subtask_status or "还没有调用工具"}
-
-【当前状态】
-- 迭代次数: {task.iteration_count}/{task.max_iterations}
-- 任务状态: {task.status.value}
-
-【决策规则】
-1. 如果任务已经完成 → action: finish
-2. 如果任务无法继续 → action: fail
-3. 如果不需要调用工具，直接回复用户 → action: reply
-4. 如果需要调用工具 → action: call_tool
-
-【返回格式】
-只返回JSON，不要有其他内容。
-
-示例1（调用工具）:
-{{"action": "call_tool", "tool_name": "diagnose_error", "args": {{"error_id": "err_001"}}, "reasoning": "需要诊断错误"}}
-
-示例2（直接回复）:
-{{"action": "reply", "content": "好的，我来帮你处理这个任务。", "reasoning": "任务简单，不需要调用工具"}}
-
-示例3（任务完成）:
-{{"action": "finish", "result": "错误已修复完成", "reasoning": "所有步骤已完成"}}
-
-示例4（任务失败）:
-{{"action": "fail", "reason": "无法找到对应的工具", "reasoning": "所需工具不存在"}}"""
-
-    def _parse_decision(self, content: str) -> Optional[Dict[str, Any]]:
-        """解析LLM返回的决策"""
-        try:
-            start = content.find('{')
-            end = content.rfind('}') + 1
-            if start >= 0 and end > start:
-                return json.loads(content[start:end])
-        except json.JSONDecodeError as e:
-            log(self.name, "WARNING", f"JSON解析失败: {e}")
-
-        return {"action": "reply", "content": content[:200], "reasoning": "无法解析为结构化决策"}
-
-    def _record_step(self, task: Task, action: str, decision: Dict, result: Any = None):
-        """记录ReAct步骤"""
-        task.reasoning_history.append({
-            "step": len(task.reasoning_history) + 1,
-            "action": action,
-            "action_display": decision.get("tool_name", action) if action == "call_tool" else action,
-            "reasoning": decision.get("reasoning", ""),
-            "result": result
-        })
-
-    # ========== 取消任务 ==========
 
     def cancel_task(self, task_id: str) -> bool:
         """取消任务"""
@@ -710,19 +256,21 @@ class EngineerAgent:
             )
         except Exception:
             pass
-        try:
-            from shared.experience import safe_finalize_task_experience
-            safe_finalize_task_experience(self, task, False)
-        except Exception:
-            pass
+        if not getattr(task, "heal_context", None):
+            try:
+                from shared.experience import safe_finalize_task_experience
+                safe_finalize_task_experience(self, task, False)
+            except Exception:
+                pass
 
     def _persist_task(self, task: Task, success: bool):
         """把 engineer 任务写入 MySQL raw/summary，便于审计与量化。"""
-        try:
-            from shared.experience import safe_finalize_task_experience
-            safe_finalize_task_experience(self, task, success)
-        except Exception:
-            pass
+        if not getattr(task, "heal_context", None):
+            try:
+                from shared.experience import safe_finalize_task_experience
+                safe_finalize_task_experience(self, task, success)
+            except Exception:
+                pass
         try:
             if task.completed_at is None:
                 task.completed_at = datetime.now()
@@ -754,6 +302,530 @@ class EngineerAgent:
             )
         except Exception as e:
             log(self.name, "WARNING", f"engineer 任务落库失败: {e}")
+
+    # ========== 统一状态机 + 错误自愈状态机实现 ==========
+
+    async def _call_llm_text(self, system_prompt: str, user_prompt: str, max_tokens: int = 2000) -> str:
+        def _sync():
+            resp = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.2,
+                max_tokens=max_tokens,
+            )
+            return resp.choices[0].message.content or ""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, _sync)
+
+    async def _heal_llm_json(self, system_prompt: str, user_prompt: str) -> Optional[Dict[str, Any]]:
+        raw = await self._call_llm_text(system_prompt, user_prompt)
+        return self._parse_json_obj(raw)
+
+    def _parse_json_obj(self, content: str) -> Optional[Dict[str, Any]]:
+        if not content:
+            return None
+        text = re.sub(r"```json\s*", "", content)
+        text = re.sub(r"```\s*", "", text)
+        try:
+            obj = json.loads(text)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            pass
+        start, end = text.find("{"), text.rfind("}") + 1
+        if start >= 0 and end > start:
+            try:
+                obj = json.loads(text[start:end])
+                return obj if isinstance(obj, dict) else None
+            except Exception:
+                return None
+        return None
+
+    def _format_iso_memory(self, memory: List[Dict]) -> str:
+        lines = ["【任务完整上下文】"]
+        for item in memory:
+            role = item.get("role", "unknown")
+            content = str(item.get("content", ""))
+            if item.get("tool_name"):
+                lines.append(f"[{role}:{item.get('tool_name')}] {content}")
+            else:
+                lines.append(f"[{role}] {content}")
+        return "\n".join(lines)
+
+    def _build_engineer_states_desc(self, task: Task) -> str:
+        if not self.states:
+            return "【可用状态】\n- reply: 完成任务并返回结果\n- fail: 任务失败"
+        states = self.states.get_agent_state_list(self.name, getattr(task, "level", 1))
+        is_heal = bool(getattr(task, "heal_context", None))
+        lines = ["【可用状态】"]
+        for s in states:
+            if not is_heal and s.state_id.startswith("heal_"):
+                continue
+            if is_heal and s.state_id == "reply":
+                continue
+            lines.append(f"- {s.state_id}: {s.description}")
+        lines.append("")
+        lines.append('输出 JSON 格式：{"state":"状态ID","reasoning":"理由","data":{...}}')
+        return "\n".join(lines)
+
+    async def _decide_next_state(self, task: Task) -> Optional[Dict[str, Any]]:
+        if getattr(task, "_forced_state", None):
+            forced = task._forced_state
+            data = getattr(task, "_forced_data", None) or {}
+            task._forced_state = None
+            task._forced_data = {}
+            self._emit_process(f"⚡ 确定性预匹配 → {forced}", "⚡")
+            return {"state": forced, "reasoning": "strict deterministic pre-match", "data": data}
+        memory_text = self._format_iso_memory(task.isolated_memory)
+        states_desc = self._build_engineer_states_desc(task)
+        tools_summary = self.tools.get_tools_summary() if self.tools and self.tools.list_tools() else "暂无可用工具"
+        is_heal = bool(getattr(task, "heal_context", None))
+        heal_guide = ""
+        if is_heal:
+            from shared.selfheal.constants import SELFHEAL_GUIDE
+            heal_guide = "\n" + SELFHEAL_GUIDE
+        system_prompt = (
+            "你是 Engineer，SOLAR_MA 的统一状态机 Agent，和 Creator/Scavenger 使用同一套状态运行时。"
+            "你的工具赋予你诊断、生成工具、修改工具元数据、验证代码补丁与恢复任务的能力。\n"
+            "通用规则：只返回严格 JSON（不要 markdown）；根据上下文选择最合适的下一步状态；"
+            "工具调用使用 state=call_tool, data={\"tool_name\":\"...\",\"args\":{...}}；"
+            "任务结束用 reply 或 fail。不要修改其他子 Agent 的经验库；Engineer 自身错误不递归自愈。"
+            + heal_guide
+        )
+        user_prompt = (
+            f"{memory_text}\n\n{states_desc}\n\n【可用工具】\n{tools_summary}\n\n"
+            "请选择下一步状态并只返回 JSON。"
+        )
+        try:
+            raw = await self._call_llm_text(system_prompt, user_prompt, max_tokens=2200)
+            decision = self._parse_json_obj(raw)
+            if decision is None:
+                log(self.name, "WARNING", "LLM 决策无法解析为 JSON")
+                return None
+            if not decision.get("state"):
+                if decision.get("action") == "call_tool":
+                    return {"state": "call_tool", "reasoning": "", "data": {"tool_name": decision.get("tool_name"), "args": decision.get("args", {})}}
+                return None
+            return decision
+        except Exception as e:
+            log(self.name, "ERROR", f"LLM 状态决策失败: {e}", error=True)
+            return None
+
+    async def _execute_state(self, task: Task, state_id: str, data: Dict) -> Optional[Dict[str, Any]]:
+        if not self.states:
+            return await self._finalize_task(task, success=False, error="状态机未初始化")
+        state_info = self.states.get_state(state_id)
+        if not state_info:
+            log(self.name, "WARNING", f"未找到匹配状态: {state_id}")
+            fail_state = self.states.get_state("fail")
+            if fail_state:
+                return await fail_state.handler(self, task, {"error": f"未知状态: {state_id}"})
+            return await self._finalize_task(task, success=False, error=f"未知状态: {state_id}")
+        try:
+            self.states.update_state_execution(state_id, self.name)
+        except Exception:
+            pass
+        task.state_path.append(state_id)
+        try:
+            result = await state_info.handler(self, task, data or {})
+            if state_info.is_final and result is not None:
+                return result
+            return result
+        except Exception as e:
+            log(self.name, "ERROR", f"状态执行异常 {state_id}: {e}", error=True)
+            fail_state = self.states.get_state("fail")
+            if fail_state:
+                return await fail_state.handler(self, task, {"error": f"状态执行失败: {str(e)}"})
+            return await self._finalize_task(task, success=False, error=f"状态执行失败: {str(e)}")
+
+    async def _execute_task(self, task_id: str) -> Dict[str, Any]:
+        """统一状态机执行循环（Engineer 与 Creator/Scavenger 同构；含检查点）。"""
+        from shared.selfheal import recovery
+        task = self._get_task(task_id)
+        if not task:
+            return {"status": "error", "error": f"任务不存在: {task_id}"}
+        self._update_task_status(task_id, TaskStatus.RUNNING)
+        self._emit_process(f"▶️ 执行任务: {task_id[:12]}...", "🚀")
+        try:
+            recovery.save_task_checkpoint("engineer", task)
+        except Exception:
+            pass
+        try:
+            while task.iteration_count < task.max_iterations:
+                task.iteration_count += 1
+                if task.status == TaskStatus.CANCELLED or is_task_cancelled(task_id):
+                    self._emit_process("⏹️ 任务已取消", "⏹️")
+                    recovery.finish_task_checkpoint("engineer", task, "cancelled")
+                    return {"status": "cancelled", "message": "任务被取消", "task_id": task_id}
+                decision = await self._decide_next_state(task)
+                if decision is None:
+                    task.error = "无法解析LLM决策"
+                    self._record_task_error(task, "llm_decision_failed", task.error)
+                    result = await self._finalize_task(task, success=False, error=task.error)
+                    recovery.finish_task_checkpoint("engineer", task, "failed")
+                    return result
+                state_id = decision.get("state")
+                data = decision.get("data", {}) or {}
+                log(self.name, "INFO", f"📋 选择状态: {state_id}")
+                self._emit_process(f"📋 选择: {state_id}", "📋")
+                result = await self._execute_state(task, state_id, data)
+                if result is not None:
+                    try:
+                        recovery.finish_task_checkpoint("engineer", task)
+                    except Exception:
+                        pass
+                    return result
+                try:
+                    recovery.save_task_checkpoint("engineer", task)
+                except Exception:
+                    pass
+                if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+                    break
+            task.error = f"达到最大迭代次数 ({task.max_iterations})"
+            self._record_task_error(task, "max_iterations", task.error)
+            result = await self._finalize_task(task, success=False, error=task.error)
+            recovery.finish_task_checkpoint("engineer", task, "failed")
+            return result
+        except Exception as e:
+            log(self.name, "ERROR", f"任务执行异常: {task_id} - {e}", error=True)
+            task.error = str(e)
+            self._record_task_error(task, "task_exception", str(e))
+            try:
+                result = await self._finalize_task(task, success=False, error=str(e))
+            except Exception:
+                result = {"status": "failed", "error": str(e), "task_id": task_id}
+            recovery.finish_task_checkpoint("engineer", task, "failed")
+            return result
+
+    async def _finalize_task(self, task: Task, success: bool, message: str = None, error: str = None) -> Dict[str, Any]:
+        if getattr(task, "heal_context", None):
+            if success:
+                task.final_result = message or task.final_result or "任务完成"
+                self._update_task_status(task.task_id, TaskStatus.COMPLETED)
+                self._persist_task(task, True)
+                try:
+                    from shared.selfheal import states as heal_states
+                    return heal_states._final_result_success(
+                        self, task, {"status": "success", "message": task.final_result}, "engineer_reply",
+                    )
+                except Exception as e:
+                    return {"status": "failed", "error": f"修复结果整理异常: {e}", "task_id": task.task_id}
+            task.error = error or task.error or "任务失败"
+            self._update_task_status(task.task_id, TaskStatus.FAILED)
+            self._persist_task(task, False)
+            try:
+                from shared.selfheal import states as heal_states
+                return heal_states._final_result_failed(
+                    self, task, task.error, (task.heal_context or {}).get("error_type"),
+                )
+            except Exception:
+                return {"status": "failed", "error": task.error, "task_id": (task.heal_context or {}).get("task_id", task.task_id), "terminal_failed": True}
+        if success:
+            task.final_result = message or task.final_result or "任务完成"
+            if task.completed_at is None:
+                task.completed_at = datetime.now()
+            self._update_task_status(task.task_id, TaskStatus.COMPLETED)
+            self._emit_process(f"✅ 任务完成: {(task.final_result or '')[:50]}...", "✅")
+            log(self.name, "INFO", f"✅ 任务完成: {task.task_id}")
+        else:
+            task.error = error or task.error or "任务失败"
+            if task.completed_at is None:
+                task.completed_at = datetime.now()
+            self._update_task_status(task.task_id, TaskStatus.FAILED)
+            self._emit_process(f"❌ 任务失败: {task.error[:50]}", "❌")
+            log(self.name, "WARNING", f"❌ 任务失败: {task.task_id} - {task.error}")
+            self._record_task_error(task, "task_failed", task.error)
+        self._persist_task(task, success)
+        try:
+            from shared.experience import extract_used_categories
+            used_categories = extract_used_categories(self.name, task)
+        except Exception:
+            used_categories = []
+        if success:
+            return {"status": "success", "message": task.final_result, "task_id": task.task_id, "used_categories": used_categories}
+        return {"status": "failed", "error": task.error, "task_id": task.task_id, "used_categories": used_categories}
+
+    def _build_heal_task_memory(self, task: Task, user_id: str, instruction: str, heal_context: Dict[str, Any]) -> None:
+        from shared.selfheal.constants import SELFHEAL_GUIDE
+        permanent_prompt = self.memory.get_permanent_prompt()
+        ctx = heal_context or {}
+        view = {
+            "source_agent": ctx.get("source_agent"),
+            "task_id": ctx.get("task_id"),
+            "attempt_no": ctx.get("attempt_no"),
+            "max_attempts": ctx.get("max_attempts", 3),
+            "instruction": ctx.get("instruction"),
+            "current_error": ctx.get("current_error"),
+            "error_history": ctx.get("error_history"),
+            "context": {
+                "tool_events": (ctx.get("context") or {}).get("tool_events"),
+                "reference_experience": (ctx.get("context") or {}).get("reference_experience"),
+                "state_path": (ctx.get("context") or {}).get("state_path"),
+                "result": (ctx.get("context") or {}).get("result"),
+            },
+        }
+        task.isolated_memory = [
+            {"role": "system", "content": permanent_prompt},
+            {"role": "system", "content": SELFHEAL_GUIDE},
+            {"role": "system", "content": "【修复任务上下文】\n" + json.dumps(view, ensure_ascii=False, default=str)[:12000]},
+            {"role": "user", "content": instruction},
+        ]
+
+    def _create_task_with_id(
+        self, task_id: str, user_id: str, instruction: str,
+        *, attempt_no: int = 1, heal_context: Optional[Dict[str, Any]] = None, skip_heal: bool = False,
+    ) -> Task:
+        task = Task(task_id=task_id, user_id=user_id, instruction=instruction)
+        task.attempt_no = int(attempt_no or 1)
+        task.skip_heal = bool(skip_heal)
+        task.heal_context = heal_context
+        try:
+            if heal_context is not None:
+                self._build_heal_task_memory(task, user_id, instruction, heal_context)
+            else:
+                permanent_prompt = self.memory.get_permanent_prompt()
+                all_messages = self.memory.short_term.get_messages()
+                recent_messages = all_messages[-5:] if len(all_messages) > 5 else all_messages
+                isolated = [
+                    {"role": "system", "content": permanent_prompt},
+                    {"role": "system", "content": "【以下是你执行任务时可以参考的最近对话上下文】"},
+                ]
+                for msg in recent_messages:
+                    content = msg.get("content", "")
+                    if len(content) > 500:
+                        content = content[:500] + "..."
+                    isolated.append({"role": msg.get("role", "user"), "content": content})
+                isolated.append({"role": "user", "content": instruction})
+                task.isolated_memory = isolated
+        except Exception as e:
+            log(self.name, "WARNING", f"任务独立记忆初始化失败: {e}")
+            task.isolated_memory = [
+                {"role": "system", "content": self.memory.get_permanent_prompt()},
+                {"role": "user", "content": instruction},
+            ]
+        if heal_context is None:
+            try:
+                from shared.experience import safe_append_experience_context
+                safe_append_experience_context(self, task)
+            except Exception:
+                pass
+        with self._task_lock:
+            self._tasks[task_id] = task
+        return task
+
+    async def handle_task(
+        self,
+        instruction: str,
+        input_files: list = None,
+        task_id: str = None,
+        subtask_id: str = "",
+        callback_url: str = None,
+        user_id: str = "default",
+        attempt_no: int = 1,
+        skip_heal: bool = False,
+        async_mode: bool = False,
+    ) -> Dict[str, Any]:
+        if not task_id:
+            task_id = self._generate_task_id()
+            log(self.name, "INFO", f"📥 收到任务（无task_id，自动生成）: {instruction[:50]}...")
+        else:
+            log(self.name, "INFO", f"📥 收到任务: {task_id} | {instruction[:50]}...")
+        if is_task_cancelled(task_id):
+            return {"status": "cancelled", "message": f"任务 {task_id} 已被取消", "task_id": task_id}
+        before_files = set(self._list_output_files())
+        local_files = self._process_input_files(input_files or [])
+        task = self._create_task_with_id(
+            task_id, user_id, instruction, attempt_no=attempt_no,
+            heal_context=None, skip_heal=skip_heal,
+        )
+        task.subtask_id = subtask_id
+        task.callback_url = callback_url
+        task.async_mode = bool(async_mode)
+        self.memory.add_short_term("user", instruction)
+        if local_files:
+            self.memory.add_short_term("system", f"用户提供了输入文件: {[f.name for f in local_files]}")
+        self._emit_process(f"▶️ 开始执行任务: {task_id[:12]}...", "🚀")
+        self._update_task_status(task_id, TaskStatus.RUNNING)
+        result = await self._execute_task(task_id)
+        after_files = set(self._list_output_files())
+        new_files = list(after_files - before_files)
+        if result.get("status") == "success":
+            result["output_files"] = new_files
+        result["task_id"] = task_id
+        self.memory.add_short_term("assistant", str(result.get("message", "")))
+        if callback_url and task_id and not async_mode:
+            status = result.get("status", "error")
+            if status == "success":
+                await send_callback(
+                    callback_url=callback_url, task_id=task_id, subtask_id=subtask_id,
+                    status="completed", result=result.get("message", "任务完成"), output_files=new_files,
+                )
+            elif status == "cancelled":
+                await send_callback(callback_url=callback_url, task_id=task_id, subtask_id=subtask_id, status="cancelled", error="用户取消")
+            else:
+                await send_callback(
+                    callback_url=callback_url, task_id=task_id, subtask_id=subtask_id,
+                    status="failed", error=result.get("error", "未知错误"),
+                )
+            clear_cancelled_task(task_id)
+        return result
+
+    async def handle_heal(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Engineer 修复任务入口（由失败网关自动调用，Conductor 不主动调用修复）。"""
+        from shared.selfheal import classifier, store, recovery
+        from shared.selfheal import states as heal_states
+        from shared.selfheal.constants import SELFHEAL_GUIDE, STATE_FOR_ERROR, ERROR_UNKNOWN, MAX_ATTEMPTS
+        payload = payload if isinstance(payload, dict) else {}
+        repair_id = str(payload.get("repair_id") or f"repair_{uuid.uuid4().hex[:12]}")
+        task_id = str(payload.get("task_id") or payload.get("context", {}).get("task_id") or f"heal_{repair_id}")
+        source = str(payload.get("source_agent") or payload.get("context", {}).get("source_agent") or "")
+        instruction = str(payload.get("instruction") or payload.get("context", {}).get("instruction") or f"修复 {source} 的任务失败")
+        error_text = str(payload.get("error") or payload.get("context", {}).get("task_error") or "未知错误")
+        attempt_no = int(payload.get("attempt_no") or payload.get("context", {}).get("attempt_no") or 1)
+        payload_ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+        ctx = dict(payload_ctx)
+        ctx.update({
+            "repair_id": repair_id,
+            "task_id": task_id,
+            "source_agent": source,
+            "instruction": payload.get("instruction") or ctx.get("instruction") or instruction,
+            "attempt_no": attempt_no,
+            "max_attempts": int(payload.get("max_attempts", MAX_ATTEMPTS)),
+            "error": error_text,
+            "current_error": error_text,
+            "error_history": list(payload.get("error_history") or []),
+            "context": payload_ctx,
+        })
+        # 保留网关传入的原始工作上下文（工具输入输出等）
+        if payload_ctx.get("instruction"):
+            ctx["instruction"] = payload.get("instruction") or payload_ctx.get("instruction")
+        if payload_ctx.get("user_id"):
+            ctx["user_id"] = payload_ctx.get("user_id")
+        if payload_ctx.get("source_agent"):
+            source = payload_ctx.get("source_agent")
+            ctx["source_agent"] = source
+
+        # 如果该任务历史已存在（首次调用由网关创建 case），确保 case 可查
+        try:
+            store.ensure_selfheal_tables()
+            if store.get_case(repair_id) is None:
+                store.create_case(
+                    repair_id, task_id, source, ctx.get("instruction", instruction),
+                    error_text, ctx, error_type="", status="repairing", attempt_no=attempt_no,
+                )
+            else:
+                store.update_case(repair_id, status="repairing", attempt_count=attempt_no, context=ctx)
+        except Exception:
+            pass
+
+        # 第一轮：严格的确定性预匹配（命中则跳过 triage LLM）
+        cls = classifier.classify_error(error_text, ctx.get("context") or ctx)
+        ctx["classification"] = cls
+        forced_state = None
+        if cls.get("matched"):
+            etype = cls["error_type"]
+            ctx["error_type"] = etype
+            forced_state = STATE_FOR_ERROR.get(etype)
+        else:
+            ctx["error_type"] = ERROR_UNKNOWN
+        task = self._create_task_with_id(
+            task_id, ctx.get("user_id") or "default", instruction,
+            attempt_no=attempt_no, heal_context=ctx, skip_heal=True,
+        )
+        if forced_state:
+            task._forced_state = forced_state
+            task._forced_data = {"classification": cls}
+        try:
+            try:
+                recovery.save_task_checkpoint("engineer", task)
+            except Exception:
+                pass
+            result = await self._execute_task(task_id)
+        except Exception as e:
+            # Engineer 自身错误：不再递归自愈；记录审计并返回彻底失败
+            log(self.name, "ERROR", f"Engineer 自愈执行异常: {e}", error=True)
+            self._record_task_error(task, "engineer_heal_exception", str(e))
+            result = heal_states._final_result_failed(self, task, f"Engineer 自身执行异常: {e}", ctx.get("error_type") or ERROR_UNKNOWN)
+        if not isinstance(result, dict):
+            result = heal_states._final_result_failed(self, task, "Engineer 未返回有效结果", ctx.get("error_type") or ERROR_UNKNOWN)
+        if result.get("status") != "success" and not result.get("terminal_failed"):
+            result = heal_states._final_result_failed(
+                self, task, str(result.get("error") or result.get("message") or "修复失败"),
+                ctx.get("error_type") or ERROR_UNKNOWN,
+            )
+        # 回填 case 上下文（错误来源经验已由状态处理器按来源+类型写入）
+        try:
+            store.update_case(
+                repair_id,
+                error_type=ctx.get("error_type") or ERROR_UNKNOWN,
+                context=ctx,
+                status="success" if result.get("status") == "success" else "terminal_failed",
+                attempt_count=int(ctx.get("attempt_no", attempt_no) or attempt_no),
+                final_error="" if result.get("status") == "success" else str(result.get("error", ""))[:4000],
+                error_chain=ctx.get("error_history") or [],
+            )
+        except Exception:
+            pass
+        result["task_id"] = task_id
+        result.setdefault("attempts_used", int(ctx.get("attempt_no", attempt_no) or attempt_no))
+        return result
+
+    async def resume_interrupted_tasks(self) -> int:
+        """启动时读取断电/热补丁中断的 Engineer 任务并自动继续（从最后输出继续决策）。"""
+        from shared.selfheal import recovery
+        if str(os.getenv("SOLAR_DISABLE_RECOVERY", "0")).lower() in ("1", "true", "on", "yes"):
+            return 0
+        try:
+            rows = recovery.list_resumable("engineer")
+        except Exception:
+            return 0
+        resumed = 0
+        for r in rows:
+            task_id = r["task_id"]
+            if task_id in self._tasks:
+                continue
+            try:
+                row = r["row"]
+                extra = r.get("extra") or {}
+                task = Task(task_id=task_id, user_id=row.get("user_id") or "default", instruction=row.get("instruction") or "")
+                task.status = TaskStatus.RUNNING
+                task.isolated_memory = list(r.get("isolated_memory") or [])
+                task.state_path = list(r.get("state_path") or [])
+                task.iteration_count = int(row.get("iteration_count") or 0)
+                task.level = int(row.get("level") or 1)
+                task.attempt_no = int(row.get("attempt_no") or 1)
+                task.subtask_id = row.get("subtask_id") or ""
+                task.callback_url = row.get("callback_url") or None
+                task.heal_context = extra.get("heal_context") if isinstance(extra, dict) else None
+                task.skip_heal = bool(extra.get("skip_heal", False)) if isinstance(extra, dict) else False
+                task.async_mode = bool(extra.get("async_mode", False)) if isinstance(extra, dict) else False
+                with self._task_lock:
+                    self._tasks[task_id] = task
+                asyncio.create_task(self._resume_one(task_id))
+                resumed += 1
+            except Exception:
+                continue
+        return resumed
+
+    async def _resume_one(self, task_id: str):
+        try:
+            result = await self._execute_task(task_id)
+            task = self._get_task(task_id)
+            if task is not None and getattr(task, "async_mode", False):
+                try:
+                    from shared.async_comm import deliver_async_result
+                    await deliver_async_result(
+                        self, task_id, result,
+                        callback_url=getattr(task, "callback_url", None),
+                        subtask_id=getattr(task, "subtask_id", ""),
+                    )
+                except Exception:
+                    pass
+            log(self.name, "INFO", f"🔁 恢复任务完成: {task_id} status={result.get('status') if isinstance(result, dict) else '?'}")
+        except Exception as e:
+            log(self.name, "ERROR", f"恢复任务异常: {task_id} - {e}", error=True)
 
     async def repair_error(self, error_id: str) -> Dict[str, Any]:
         """自进化修复入口：供 /api/repair 与 Conductor 调用。"""

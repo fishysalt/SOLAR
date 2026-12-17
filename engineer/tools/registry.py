@@ -93,6 +93,12 @@ class ToolRegistry:
             lines.append(f"- **{tool.name}**: {tool.description}")
         return "\n".join(lines)
 
+    def get_wait_time(self, tool_name: str) -> float:
+        return 0.05
+
+    def reload_agent_tools(self, agent_name: str = None) -> int:
+        return len(self._tools)
+
 
 # 全局单例
 _tool_registry = None

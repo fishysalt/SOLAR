@@ -3,6 +3,8 @@
 import json
 import yaml
 import re
+import time
+import uuid
 import asyncio
 import threading
 import concurrent.futures
@@ -135,6 +137,7 @@ class ConductorAgent:
         self._user_tasks: Dict[str, List[str]] = {}
         self._task_counter = 0
         self._task_lock = threading.Lock()
+        self._pending_subtasks: Dict[str, asyncio.Future] = {}
 
         self.api_host = "localhost"
         self.api_port = 7860
@@ -638,6 +641,29 @@ class ConductorAgent:
         self._emit_process(f"▶️ 执行任务: {task_id[:12]}...", "🚀")
         log_with_timestamp(self.name, "INFO", f"▶️ _execute_task 开始: {task_id}, 迭代: {task.iteration_count}")
 
+        # 断电/重启恢复：若检查点中记录着正在等待的子任务，先按 task_id 等结果回来再继续状态循环
+        pending = getattr(task, "pending_call", None)
+        if pending:
+            log_with_timestamp(self.name, "INFO", f"🔁 恢复等待子任务: {pending.get('agent_name')} / {pending.get('child_task_id')}")
+            try:
+                from shared.selfheal import recovery
+                recovery.save_task_checkpoint(self.name, task, extra={"pending_call": pending})
+            except Exception:
+                pass
+            result = await self._wait_for_subtask_result(task, pending)
+            self._apply_call_agent_result(task, pending, result)
+            task.pending_call = None
+            try:
+                from shared.selfheal import recovery
+                recovery.save_task_checkpoint(self.name, task)
+            except Exception:
+                pass
+        try:
+            from shared.selfheal import recovery
+            recovery.save_task_checkpoint(self.name, task)
+        except Exception:
+            pass
+
         try:
             while task.iteration_count < task.max_iterations:
                 task.iteration_count += 1
@@ -666,6 +692,12 @@ class ConductorAgent:
                 # 2. 执行状态（使用动态路由）
                 await self._execute_state(task, state_id, data)
 
+                try:
+                    from shared.selfheal import recovery
+                    recovery.save_task_checkpoint(self.name, task)
+                except Exception:
+                    pass
+
                 # 3. 检查是否应该结束循环
                 if task.status in [TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.AWAITING_CONFIRMATION]:
                     log_with_timestamp(self.name, "INFO", f"⏹️ 任务状态变化: {task.status.value}，结束循环")
@@ -674,6 +706,11 @@ class ConductorAgent:
             if task.iteration_count >= task.max_iterations and task.status not in [TaskStatus.COMPLETED, TaskStatus.AWAITING_CONFIRMATION]:
                 task.error = f"达到最大迭代次数 ({task.max_iterations})"
                 self._update_task_status(task_id, TaskStatus.FAILED)
+                try:
+                    from shared.selfheal import recovery
+                    recovery.finish_task_checkpoint(self.name, task, "failed")
+                except Exception:
+                    pass
                 try:
                     from shared.experience import safe_finalize_task_experience
                     safe_finalize_task_experience(self, task, False)
@@ -698,6 +735,11 @@ class ConductorAgent:
             log_with_timestamp(self.name, "ERROR", f"任务执行异常: {task_id} - {e}", error=True)
             self._update_task_status(task_id, TaskStatus.FAILED)
             task.error = str(e)
+            try:
+                from shared.selfheal import recovery
+                recovery.finish_task_checkpoint(self.name, task, "failed")
+            except Exception:
+                pass
             try:
                 from shared.experience import safe_finalize_task_experience
                 safe_finalize_task_experience(self, task, False)
@@ -833,6 +875,174 @@ class ConductorAgent:
         from shared.states.handlers.complete import handle_complete
         return await handle_complete(self, task, data)
 
+    # ========== 真异步子任务通信 ==========
+
+    def _normalize_callback_result(self, payload: Dict[str, Any], child_task_id: str) -> Dict[str, Any]:
+        raw = str((payload or {}).get("status") or "failed").lower()
+        if raw in ("completed", "success"):
+            status = "success"
+        elif raw in ("cancelled", "canceled"):
+            status = "cancelled"
+        else:
+            status = "failed"
+        msg = (payload or {}).get("result") or ""
+        err = (payload or {}).get("error") or ""
+        out: Dict[str, Any] = {
+            "status": status,
+            "task_id": child_task_id,
+            "message": msg if msg else ("" if status == "success" else (err or "子任务失败")),
+            "output_files": (payload or {}).get("output_files") or [],
+        }
+        if status != "success":
+            out["error"] = err or msg or "子任务失败"
+        if (payload or {}).get("used_categories"):
+            out["used_categories"] = payload["used_categories"]
+        return out
+
+    def _normalize_async_result(self, row: Dict[str, Any], child_task_id: str) -> Dict[str, Any]:
+        raw_status = str(row.get("status") or "failed").lower()
+        if raw_status in ("success", "completed"):
+            status = "success"
+        elif raw_status in ("cancelled", "canceled"):
+            status = "cancelled"
+        else:
+            status = "failed"
+        res = row.get("result") if isinstance(row.get("result"), dict) else {}
+        out = dict(res or {})
+        out["status"] = status
+        out["task_id"] = child_task_id
+        if not out.get("message"):
+            out["message"] = "" if status == "success" else (out.get("error") or row.get("error") or "子任务失败")
+        if status != "success":
+            out["error"] = out.get("error") or row.get("error") or out.get("message") or "子任务失败"
+        if not out.get("output_files"):
+            out["output_files"] = out.get("output_files") or []
+        return out
+
+    async def _wait_for_subtask_result(self, task: Task, pending: Dict[str, Any]) -> Dict[str, Any]:
+        """按 task_id 等待子任务结果：短 HTTP 提交 + 回调 Future / 共享结果表轮询（无长连接）。
+
+        超时策略：SOLAR_CALL_AGENT_WAIT_TIMEOUT 默认 0（一直等）；>0 时超时判错。
+        子任务重启/热补丁期间，此等待不受连接中断影响。
+        """
+        import os
+        from shared.async_comm import ensure_async_results_table, get_async_result
+
+        agent_name = str(pending.get("agent_name") or "")
+        instruction = str(pending.get("instruction") or "")
+        child_task_id = str(pending.get("child_task_id") or "")
+        subtask_id = str(pending.get("subtask_id") or child_task_id)
+        if not agent_name or not instruction or not child_task_id:
+            return {"status": "failed", "error": "call_agent 缺少参数", "task_id": child_task_id}
+        try:
+            ensure_async_results_table()
+        except Exception:
+            pass
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        self._pending_subtasks[child_task_id] = future
+        try:
+            timeout = float(os.getenv("SOLAR_CALL_AGENT_WAIT_TIMEOUT", "0") or 0)
+        except Exception:
+            timeout = 0.0
+        deadline = (time.time() + timeout) if timeout > 0 else None
+        submitted = False
+        last_submit_error = ""
+        callback_url = f"{self.callback_base_url}/api/callback"
+        try:
+            while True:
+                # 1) 先查持久化结果表（断电恢复/回调丢失/子 Agent 已完成后重启）
+                try:
+                    row = get_async_result(agent_name, child_task_id)
+                except Exception:
+                    row = None
+                if row and str(row.get("status") or "").lower() in ("success", "completed", "failed", "error", "cancelled"):
+                    return self._normalize_async_result(row, child_task_id)
+                # 2) 回调 Future
+                if future.done():
+                    try:
+                        payload = future.result()
+                    except Exception as e:
+                        payload = {"status": "failed", "error": str(e)}
+                    return self._normalize_callback_result(payload, child_task_id)
+                # 3) 提交（短请求，立即返回 accepted；失败则重试直到结果/超时）
+                if not submitted:
+                    try:
+                        from conductor.http_client import get_http_client
+                        client = get_http_client()
+                        resp = await client.send_task(
+                            agent_name, instruction,
+                            task_id=child_task_id,
+                            subtask_id=subtask_id,
+                            callback_url=callback_url,
+                            user_id=getattr(task, "user_id", "default"),
+                            async_mode=True,
+                        )
+                        if isinstance(resp, dict) and (resp.get("status") == "accepted" or resp.get("task_id")):
+                            submitted = True
+                            log_with_timestamp(self.name, "INFO", f"📤 子任务已异步受理: {agent_name}/{child_task_id}")
+                        else:
+                            last_submit_error = str(resp.get("error") if isinstance(resp, dict) else resp)
+                    except Exception as e:
+                        last_submit_error = f"{type(e).__name__}: {e}"
+                if deadline is not None and time.time() >= deadline:
+                    return {
+                        "status": "failed",
+                        "error": f"等待子 Agent {agent_name} 结果超时（{timeout:.0f}s）" + (f": {last_submit_error}" if last_submit_error else ""),
+                        "task_id": child_task_id,
+                        "timeout": True,
+                    }
+                wait_slice = 0.5 if submitted else 1.0
+                try:
+                    if not future.done():
+                        await asyncio.wait_for(asyncio.shield(future), timeout=wait_slice)
+                except asyncio.TimeoutError:
+                    pass
+                except Exception:
+                    pass
+        finally:
+            self._pending_subtasks.pop(child_task_id, None)
+
+    def _apply_call_agent_result(self, task: Task, pending: Dict[str, Any], result: Dict[str, Any]) -> None:
+        agent_name = str(pending.get("agent_name") or "")
+        instruction = str(pending.get("instruction") or "")
+        result = result if isinstance(result, dict) else {"status": "failed", "error": str(result)}
+        content = result.get("message") or result.get("error") or "执行完成"
+        task.isolated_memory.append({
+            "role": agent_name,
+            "content": str(content),
+        })
+        if result.get("status") != "success":
+            log_with_timestamp(self.name, "WARNING", f"子Agent调用失败: {result.get('error')}")
+        try:
+            from shared.experience import match_categories
+            cats = result.get("used_categories") if isinstance(result.get("used_categories"), list) else []
+            if not cats:
+                try:
+                    cats = match_categories("conductor", instruction)
+                except Exception:
+                    cats = []
+            events = getattr(task, "tool_events", None)
+            if events is None:
+                events = []
+                task.tool_events = events
+            started_at = float(pending.get("started_at") or time.time())
+            events.append({
+                "tool": f"call_agent:{agent_name}",
+                "args": {"agent_name": agent_name, "instruction": instruction},
+                "result": str(content),
+                "success": result.get("status") == "success",
+                "error": "" if result.get("status") == "success" else str(result.get("error") or ""),
+                "elapsed": round(max(0.0, time.time() - started_at), 3),
+                "categories": cats,
+            })
+        except Exception:
+            pass
+        try:
+            task.updated_at = datetime.now()
+        except Exception:
+            pass
+
     async def handle_callback(
         self,
         task_id: str,
@@ -843,8 +1053,29 @@ class ConductorAgent:
         output_files: Optional[List[str]] = None,
     ) -> bool:
         """接收子 Agent 的异步回调（兼容 /api/callback）。"""
+        fut = (getattr(self, "_pending_subtasks", None) or {}).get(task_id)
+        if fut is not None and not fut.done():
+            fut.set_result({
+                "task_id": task_id,
+                "subtask_id": subtask_id,
+                "status": status,
+                "result": result,
+                "error": error,
+                "output_files": output_files or [],
+            })
+            log_with_timestamp(self.name, "INFO", f"📥 回调已唤醒等待: {task_id} status={status}")
+            return True
         task = self._get_task(task_id)
         if not task:
+            # 可能是子 Agent 异步回调：若等待循环已通过结果表拿到结果并清理了 Future，
+            # 结果表里存在该 task_id 时视为已处理，不重复警告/追加记忆。
+            try:
+                from shared.async_comm import find_async_result_by_task
+                if find_async_result_by_task(task_id):
+                    log_with_timestamp(self.name, "INFO", f"📥 回调对应结果已由结果表处理: {task_id} status={status}")
+                    return True
+            except Exception:
+                pass
             log_with_timestamp(self.name, "WARNING", f"收到未知任务的回调: {task_id}")
             return False
         payload = result if result is not None else (error or status)
@@ -960,6 +1191,50 @@ class ConductorAgent:
         # )
 
         log_with_timestamp(self.name, "INFO", f"💾 任务记忆已存储: {task.task_id}")
+        try:
+            from shared.selfheal import recovery
+            recovery.finish_task_checkpoint(self.name, task)
+        except Exception:
+            pass
+
+    async def resume_interrupted_tasks(self) -> int:
+        """系统启动时恢复断电/重启中断的 Conductor 任务（不含等待用户确认的任务）。"""
+        import os
+        from shared.selfheal import recovery
+        if str(os.getenv("SOLAR_DISABLE_RECOVERY", "0")).lower() in ("1", "true", "on", "yes"):
+            return 0
+        try:
+            rows = recovery.list_resumable(self.name)
+        except Exception:
+            return 0
+        resumed = 0
+        for r in rows:
+            task_id = r["task_id"]
+            if task_id in self._tasks:
+                continue
+            try:
+                row = r["row"]
+                task = Task(task_id, row.get("user_id") or "default", row.get("instruction") or "")
+                task.status = TaskStatus.RUNNING
+                task.isolated_memory = list(r.get("isolated_memory") or [])
+                task.state_path = list(r.get("state_path") or [])
+                task.iteration_count = int(row.get("iteration_count") or 0)
+                task.level = int(row.get("level") or 1)
+                task.final_result = row.get("final_result") or None
+                extra = r.get("extra") or {}
+                task.pending_call = extra.get("pending_call") if isinstance(extra, dict) else None
+                with self._task_lock:
+                    self._tasks[task_id] = task
+                    uid = task.user_id
+                    if uid not in self._user_tasks:
+                        self._user_tasks[uid] = []
+                    if task_id not in self._user_tasks[uid]:
+                        self._user_tasks[uid].append(task_id)
+                asyncio.create_task(self._execute_task(task_id))
+                resumed += 1
+            except Exception:
+                continue
+        return resumed
 
     async def _generate_task_summary(self, task: Task) -> Dict:
         memory_snippet = self._format_memory(task.isolated_memory[-10:])

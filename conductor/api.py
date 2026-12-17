@@ -1,6 +1,7 @@
 """Conductor HTTP API - 供UI和子Agent调用"""
 
 import sys
+import asyncio
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -144,6 +145,15 @@ async def health_check():
 @app.get("/api/ready")
 async def readiness_check():
     return {"status": "ready"}
+
+
+@app.on_event("startup")
+async def _resume_on_startup():
+    try:
+        if hasattr(conductor, "resume_interrupted_tasks"):
+            asyncio.create_task(conductor.resume_interrupted_tasks())
+    except Exception:
+        pass
 
 
 # ========== 启动入口 ==========

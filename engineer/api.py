@@ -33,6 +33,9 @@ class TaskRequestV2(TaskRequest):
     subtask_id: Optional[str] = ""
     callback_url: Optional[str] = None
     user_id: Optional[str] = "default"
+    attempt_no: Optional[int] = 1
+    skip_heal: Optional[bool] = False
+    async_mode: Optional[bool] = False
 
 
 class TaskCancelRequest(BaseModel):
@@ -92,13 +95,30 @@ async def handle_task(request: TaskRequestV2):
     兼容旧版本：不带 task_id 的调用仍然工作
     """
     try:
+        if request.async_mode:
+            from shared.async_comm import submit_agent_task_async
+            return await submit_agent_task_async(
+                engineer,
+                instruction=request.instruction,
+                input_files=request.input_files or [],
+                task_id=request.task_id,
+                subtask_id=request.subtask_id or "",
+                callback_url=request.callback_url,
+                user_id=request.user_id or "default",
+                attempt_no=int(request.attempt_no or 1),
+                skip_heal=bool(request.skip_heal),
+                repair_id="",
+            )
         result = await engineer.handle_task(
             instruction=request.instruction,
             input_files=request.input_files,
             task_id=request.task_id,
             subtask_id=request.subtask_id or "",
             callback_url=request.callback_url,
-            user_id=request.user_id or "default"
+            user_id=request.user_id or "default",
+            attempt_no=int(request.attempt_no or 1),
+            skip_heal=bool(request.skip_heal),
+            async_mode=False,
         )
         return result
     except Exception as e:
@@ -113,6 +133,28 @@ async def handle_task(request: TaskRequestV2):
 async def health_check():
     """健康检查"""
     return {"status": "ok", "agent": "engineer"}
+
+
+@app.post("/api/heal")
+async def heal_task(payload: Dict[str, Any]):
+    """错误自愈入口：子 Agent 失败时由失败网关自动调用（Conductor 不主动调用修复）。"""
+    try:
+        return await engineer.handle_heal(payload or {})
+    except Exception as e:
+        return {
+            "status": "failed",
+            "error": f"Engineer 自愈处理异常: {type(e).__name__}: {e}",
+            "terminal_failed": True,
+        }
+
+
+@app.on_event("startup")
+async def _resume_on_startup():
+    try:
+        if hasattr(engineer, "resume_interrupted_tasks"):
+            asyncio.create_task(engineer.resume_interrupted_tasks())
+    except Exception:
+        pass
 
 
 @app.post("/api/repair")
