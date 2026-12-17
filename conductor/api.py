@@ -147,6 +147,57 @@ async def readiness_check():
     return {"status": "ready"}
 
 
+# ========== 评估者 / 信息流 / 系统情况 API ==========
+
+@app.get("/api/activity")
+async def get_activity(limit: int = 100):
+    try:
+        from shared.activity import get_recent_activities
+        return {"activities": get_recent_activities(limit)}
+    except Exception as e:
+        return {"activities": [], "error": str(e)}
+
+
+@app.post("/api/judge/report")
+async def judge_report(payload: Dict[str, Any]):
+    """接收 Judge 汇报：写入信息流并返回确认（评估记录已由 Judge 自己落库）。"""
+    try:
+        eval_no = payload.get("eval_no")
+        reason = payload.get("trigger_reason") or ""
+        report_text = str(payload.get("report_text") or "").strip()
+        msg = f"收到 Judge 汇报：第{eval_no}次评估已完成 | 触发原因：{reason} | {report_text[:800]}"
+        conductor._log_activity("judge_report", msg, payload)
+        return {"status": "ok", "eval_no": eval_no}
+    except Exception as e:
+        return {"status": "error", "error": str(e)}
+
+
+@app.get("/api/judge/reports")
+async def judge_reports(limit: int = 20):
+    try:
+        from shared.judge import store as judge_store
+        return {"evaluations": judge_store.list_evaluations(limit=limit)}
+    except Exception as e:
+        return {"evaluations": [], "error": str(e)}
+
+
+@app.get("/api/system/status")
+async def system_status():
+    result: Dict[str, Any] = {"evaluations": [], "overview": {}, "pending_triggers": 0}
+    try:
+        from shared.judge import store as judge_store
+        result["evaluations"] = judge_store.list_evaluations(limit=20)
+        result["pending_triggers"] = judge_store.count_pending_triggers()
+    except Exception as e:
+        result["judge_error"] = str(e)
+    try:
+        from shared.judge.inspection import metrics_summary
+        result["overview"] = metrics_summary(limit=60)
+    except Exception as e:
+        result["overview_error"] = str(e)
+    return result
+
+
 @app.on_event("startup")
 async def _resume_on_startup():
     try:

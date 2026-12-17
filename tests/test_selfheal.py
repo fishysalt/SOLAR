@@ -290,7 +290,7 @@ class SelfHealTest(unittest.TestCase):
         transport.set_transport(ft)
         orig_llm = self.engineer._call_llm_text
         calls = []
-        async def _llm(system_prompt, user_prompt, max_tokens=2000):
+        async def _llm(system_prompt, user_prompt, max_tokens=2000, task=None):
             calls.append((system_prompt, user_prompt))
             return json.dumps({
                 "state": "heal_usage",

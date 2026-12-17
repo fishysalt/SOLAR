@@ -654,6 +654,14 @@ async def handle_heal_code(agent, task, data: Dict[str, Any]) -> Optional[Dict[s
     )
     if not applied.get("ok"):
         return _final_result_failed(agent, task, f"代码补丁应用失败: {applied.get('error')}", ERROR_CODE)
+    # 若修改了 Judge 也会用到的代码，写入一次性 Judge 待重启标记（不会循环重启）
+    try:
+        changed_paths = [str(e.get("path") or "") for e in (edits or []) if isinstance(e, dict)]
+        if any(p.startswith(("shared/", "judge/")) for p in changed_paths):
+            from shared.judge import store as judge_store
+            judge_store.mark_judge_pending_restart(patch_id, changed_paths)
+    except Exception:
+        pass
     restart = recovery.schedule_subagent_restart(reason=f"code_defect:{repair_id}")
     try:
         store.record_heal_experience(

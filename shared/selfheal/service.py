@@ -241,6 +241,19 @@ async def finalize_subagent_result(
         recovery.finish_task_checkpoint(agent.name, task)
     except Exception:
         pass
+    # 正式子任务（非内部重试/修复）结束：异步评分
+    try:
+        if (
+            getattr(agent, "name", "") in ("creator", "scavenger")
+            and not skip_heal
+            and not getattr(task, "skip_heal", False)
+            and not getattr(task, "heal_context", None)
+            and result.get("status") != "cancelled"
+        ):
+            from shared.judge.scoring import spawn_task_scoring
+            spawn_task_scoring(agent.name, task, result)
+    except Exception:
+        pass
     if result.get("status") == "success":
         if used:
             result.setdefault("used_categories", used)

@@ -600,6 +600,7 @@ class CreatorAgent:
         attempt_no: int = 1,
         repair_id: str = "",
         async_mode: bool = False,
+        parent_task_id: str = "",
     ) -> Dict[str, Any]:
         if not task_id:
             task_id = self._generate_task_id()
@@ -625,6 +626,7 @@ class CreatorAgent:
         task.attempt_no = int(attempt_no or 1)
         task.repair_id = repair_id
         task.async_mode = bool(async_mode)
+        task.parent_task_id = parent_task_id
 
         self.memory.add_short_term("user", instruction)
         if local_files:
@@ -811,6 +813,7 @@ class CreatorAgent:
                 task.attempt_no = int(row.get("attempt_no") or 1)
                 task.skip_heal = bool(extra.get("skip_heal", False)) if isinstance(extra, dict) else False
                 task.async_mode = bool(extra.get("async_mode", False)) if isinstance(extra, dict) else False
+                task.parent_task_id = extra.get("parent_task_id", "") if isinstance(extra, dict) else ""
                 task.subtask_id = row.get("subtask_id") or ""
                 task.callback_url = row.get("callback_url") or None
                 with self._task_lock:
@@ -891,6 +894,12 @@ class CreatorAgent:
             with concurrent.futures.ThreadPoolExecutor() as executor:
                 loop = asyncio.get_event_loop()
                 response = await loop.run_in_executor(executor, _sync_call)
+
+            try:
+                from shared.judge.metrics import accumulate_usage
+                accumulate_usage(task, response)
+            except Exception:
+                pass
             
             message = response.choices[0].message
             content = message.content

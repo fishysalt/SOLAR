@@ -24,6 +24,7 @@ AGENT_PORTS = {
     "scavenger": {"api": 7862, "ui": 7962},
     "engineer": {"api": 7863, "ui": 7963},
 }
+JUDGE_API_PORT = 7865
 
 
 # ========== 启动函数 ==========
@@ -113,6 +114,25 @@ def start_conductor(start_api: bool = True, start_ui: bool = True):
     return processes
 
 
+def start_judge():
+    """启动 Judge 评估者（仅 API，后台监控触发队列）。"""
+    processes = []
+    print(f"📡 启动 judge FastAPI (端口 {JUDGE_API_PORT})...")
+    api_proc = subprocess.Popen(
+        [
+            sys.executable, "-m", "uvicorn",
+            "judge.api:app",
+            "--host", "0.0.0.0",
+            "--port", str(JUDGE_API_PORT),
+        ],
+        cwd=str(PROJECT_ROOT),
+        env=_make_sub_env("judge"),
+    )
+    processes.append(("judge-api", api_proc))
+    time.sleep(1.5)
+    return processes
+
+
 def stop_processes(processes):
     """停止所有进程"""
     print("\n🛑 正在停止所有服务...")
@@ -147,6 +167,8 @@ def print_summary(processes):
     print("")
     print("📡 Engineer API:   http://localhost:7863")
     print("🖥️  Engineer UI:    http://localhost:7963")
+    print("")
+    print("📡 Judge API:      http://localhost:7865")
     print("=" * 60)
     print("💡 按 Ctrl+C 停止所有服务")
     print("=" * 60)
@@ -161,6 +183,7 @@ def main():
     parser.add_argument("--creator", action="store_true", help="仅启动 Creator")
     parser.add_argument("--scavenger", action="store_true", help="仅启动 Scavenger")
     parser.add_argument("--engineer", action="store_true", help="仅启动 Engineer")
+    parser.add_argument("--judge", action="store_true", help="仅启动 Judge 评估者")
     parser.add_argument("--api-only", action="store_true", help="只启动 FastAPI，不启动 UI")
     parser.add_argument("--ui-only", action="store_true", help="只启动 UI，不启动 FastAPI")
     parser.add_argument("--list", action="store_true", help="列出所有服务")
@@ -173,6 +196,7 @@ def main():
         print("   ✨ creator    - 内容生成 (API: 7861, UI: 7961)")
         print("   🔍 scavenger  - 信息收集 (API: 7862, UI: 7962)")
         print("   🔧 engineer   - 自进化引擎 (API: 7863, UI: 7963)")
+        print("   ⚖️ judge      - 评估者     (API: 7865)")
         return
 
     # 确定启动哪些Agent
@@ -181,7 +205,7 @@ def main():
     start_ui = not args.api_only
 
     if args.all:
-        agents_to_start = ["conductor", "creator", "scavenger", "engineer"]
+        agents_to_start = ["conductor", "creator", "scavenger", "engineer", "judge"]
     elif args.conductor:
         agents_to_start = ["conductor"]
     elif args.creator:
@@ -190,6 +214,8 @@ def main():
         agents_to_start = ["scavenger"]
     elif args.engineer:
         agents_to_start = ["engineer"]
+    elif args.judge:
+        agents_to_start = ["judge"]
     else:
         # 默认只启动 Conductor
         agents_to_start = ["conductor"]
@@ -209,6 +235,10 @@ def main():
         # 启动子Agent
         for agent in agents_to_start:
             if agent != "conductor":
+                if agent == "judge":
+                    procs = start_judge()
+                    all_processes.extend(procs)
+                    continue
                 procs = start_agent(agent, start_api=start_api, start_ui=start_ui)
                 all_processes.extend(procs)
 

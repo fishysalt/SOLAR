@@ -312,6 +312,10 @@ def refresh_main_content():
                 render_memory_page()
             elif state.current_page == "control":
                 render_control_page()
+            elif state.current_page == "stream":
+                render_stream_page()
+            elif state.current_page == "system":
+                render_system_page()
             else:
                 render_chat_page()
 
@@ -699,6 +703,94 @@ def render_control_page():
         ui.button("← 返回对话", on_click=lambda: (state.switch_page("chat"), refresh_main_content())).props("flat size=sm")
 
 
+def _api_get(path: str, timeout: float = 3.0):
+    import requests
+    try:
+        resp = requests.get(f"http://localhost:7860{path}", timeout=timeout)
+        if resp.status_code == 200:
+            return resp.json()
+    except Exception:
+        pass
+    return {}
+
+
+def render_stream_page():
+    """Conductor 全量经手信息流（时间戳，最近 100 条窗口）。"""
+    with ui.column().classes("w-full gap-2 p-4"):
+        with ui.row().classes("w-full justify-between items-center"):
+            ui.label("📡 Conductor 经手信息流（最近 100 条）").classes("font-bold text-lg")
+            ui.button("🔄 刷新", on_click=lambda: refresh_main_content()).props("flat dense size=sm")
+        data = _api_get("/api/activity?limit=100")
+        items = data.get("activities") or []
+        if not items:
+            ui.label("暂无信息流记录").classes("text-gray-400 text-sm")
+        with ui.column().classes("w-full gap-1 overflow-y-auto").style("max-height: calc(100vh - 280px);"):
+            for item in reversed(items):
+                cat = item.get("category", "info")
+                ts = str(item.get("created_at", ""))[:19]
+                with ui.row().classes("w-full items-start gap-2 border-b border-gray-100 py-1"):
+                    ui.label(ts).classes("text-xs text-gray-400 font-mono whitespace-nowrap")
+                    ui.label(f"[{cat}]").classes("text-xs text-blue-500 whitespace-nowrap")
+                    ui.label(str(item.get("message", ""))).classes("text-sm text-gray-700 break-all")
+        ui.button("← 返回对话", on_click=lambda: (state.switch_page("chat"), refresh_main_content())).props("flat size=sm")
+
+
+def render_system_page():
+    """系统情况：Judge 第 n 次评估报告、触发原因、结果与处理。"""
+    with ui.column().classes("w-full gap-3 p-4"):
+        with ui.row().classes("w-full justify-between items-center"):
+            ui.label("🩺 系统情况（Judge 评估汇报）").classes("font-bold text-lg")
+            ui.button("🔄 刷新", on_click=lambda: refresh_main_content()).props("flat dense size=sm")
+        data = _api_get("/api/system/status")
+        evals = data.get("evaluations") or []
+        if not evals:
+            ui.label("Judge 尚未完成评估").classes("text-gray-400 text-sm")
+        else:
+            latest = evals[0]
+            with ui.card().classes("w-full"):
+                ui.label(f"第 {latest.get('id')} 次评估 · {latest.get('status')}").classes("font-bold text-base")
+                reason = (
+                    f"某 Agent 近期评分不健康（{latest.get('trigger_target')}）"
+                    if latest.get("trigger_type") == "agent_unhealthy"
+                    else "每 20 个 Conductor 主任务自动巡检"
+                )
+                ui.label(f"触发原因：{reason}").classes("text-sm text-gray-600")
+                ui.label(f"完成时间：{str(latest.get('finished_at') or latest.get('created_at') or '')[:19]}").classes("text-xs text-gray-400")
+                ui.label(str(latest.get("report_text") or "")).classes("text-sm text-gray-800 whitespace-pre-wrap")
+                acts = latest.get("actions") if isinstance(latest.get("actions"), dict) else {}
+                results = acts.get("results") if isinstance(acts, dict) else []
+                for r in results or []:
+                    if not isinstance(r, dict):
+                        continue
+                    status = "成功" if r.get("ok") else "失败"
+                    detail = r.get("error") or r.get("target_key") or ""
+                    ui.label(f"· 处理 {r.get('action_type')}：{status} {str(detail)[:200]}").classes("text-xs text-gray-600")
+        if evals:
+            ui.label("历史评估").classes("font-bold text-sm mt-2")
+            with ui.column().classes("w-full gap-1 overflow-y-auto").style("max-height: 260px;"):
+                for e in evals:
+                    ui.label(f"第 {e.get('id')} 次 · {e.get('trigger_type')} · {str(e.get('created_at') or '')[:19]} · {e.get('status')}").classes("text-xs text-gray-500")
+        overview = data.get("overview") or {}
+        if overview:
+            ui.label("近期评分/效率概览").classes("font-bold text-sm mt-2")
+            scores = overview.get("scores") or {}
+            metrics = overview.get("metrics") or {}
+            with ui.row().classes("w-full gap-3 flex-wrap"):
+                for agent in ("conductor", "creator", "scavenger", "engineer"):
+                    s = scores.get(agent) or {}
+                    m = metrics.get(agent) or {}
+                    if not s and not m:
+                        continue
+                    with ui.card().classes("min-w-[150px]"):
+                        ui.label(agent).classes("font-bold text-sm")
+                        if s:
+                            ui.label(f"平均分: {s.get('avg_score')} ({s.get('count')}次)").classes("text-xs")
+                        if m:
+                            ui.label(f"tokens/task: {m.get('avg_tokens_per_task')}").classes("text-xs")
+                            ui.label(f"约耗时/任务: {int((m.get('avg_duration_ms') or 0)/1000)}s").classes("text-xs")
+        ui.button("← 返回对话", on_click=lambda: (state.switch_page("chat"), refresh_main_content())).props("flat size=sm")
+
+
 # ========== 主页面 ==========
 
 @ui.page("/")
@@ -745,6 +837,8 @@ def main_page():
                 {"id": "chat", "icon": "💬", "label": "对话"},
                 {"id": "memory", "icon": "📝", "label": "记忆"},
                 {"id": "control", "icon": "🤖", "label": "控制"},
+                {"id": "stream", "icon": "📡", "label": "信息流"},
+                {"id": "system", "icon": "🩺", "label": "系统情况"},
             ]
             
             current_page = state.current_page
@@ -800,6 +894,10 @@ def main_page():
 
     # ===== 定时刷新 =====
     ui.timer(REFRESH_INTERVAL, refresh_tasks)
+    def _auto_refresh_dynamic():
+        if state.current_page in ("stream", "system") and state.current_view == "chat":
+            refresh_main_content()
+    ui.timer(3.0, _auto_refresh_dynamic)
 
 
 # ========== 启动 ==========

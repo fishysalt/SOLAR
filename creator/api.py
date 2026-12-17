@@ -37,6 +37,7 @@ class TaskRequestV2(TaskRequest):
     skip_heal: Optional[bool] = False
     repair_id: Optional[str] = ""
     async_mode: Optional[bool] = False
+    parent_task_id: Optional[str] = ""
 
 
 class TaskCancelRequest(BaseModel):
@@ -109,6 +110,7 @@ async def handle_task(request: TaskRequestV2):
                 skip_heal=bool(request.skip_heal),
                 attempt_no=int(request.attempt_no or 1),
                 repair_id=request.repair_id or "",
+                parent_task_id=request.parent_task_id or "",
             )
         result = await creator.handle_task(
             instruction=request.instruction,
@@ -121,6 +123,7 @@ async def handle_task(request: TaskRequestV2):
             attempt_no=int(request.attempt_no or 1),
             repair_id=request.repair_id or "",
             async_mode=False,
+            parent_task_id=request.parent_task_id or "",
         )
         return result
     except Exception as e:

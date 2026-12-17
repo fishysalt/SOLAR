@@ -159,11 +159,19 @@ class ConductorAgent:
         log_with_timestamp(self.name, "INFO", "📡 过程消息回调已注册")
 
     def _emit_process(self, content: str, emoji: str = "🤔"):
+        self._log_activity("process", f"{emoji} {content}")
         if self._process_callback:
             try:
                 self._process_callback(content, emoji)
             except Exception as e:
                 log_with_timestamp(self.name, "WARNING", f"过程回调失败: {e}")
+
+    def _log_activity(self, category: str, message: str, meta: Optional[Dict[str, Any]] = None):
+        try:
+            from shared.activity import log_activity
+            log_activity(category, message, meta)
+        except Exception:
+            pass
 
     # ========== 基础方法 ==========
 
@@ -275,6 +283,7 @@ class ConductorAgent:
             self.name, "INFO",
             f"📋 任务创建: {task_id} (记忆: {len(task.isolated_memory)} 条)"
         )
+        self._log_activity("user", f"收到用户任务：{instruction[:500]}", {"task_id": task_id, "user_id": user_id})
         return task
 
     def _search_long_term_memory(self, user_id: str, instruction: str, limit: int = 10) -> List[Dict]:
@@ -513,7 +522,7 @@ class ConductorAgent:
         )
         return response.choices[0].message.content
 
-    async def _call_llm_async(self, system_prompt: str, user_prompt: str) -> str:
+    async def _call_llm_async(self, system_prompt: str, user_prompt: str, task=None) -> str:
         def _sync_call():
             return self.client.chat.completions.create(
                 model=self.model,
@@ -528,6 +537,12 @@ class ConductorAgent:
         with concurrent.futures.ThreadPoolExecutor() as executor:
             loop = asyncio.get_event_loop()
             response = await loop.run_in_executor(executor, _sync_call)
+        if task is not None:
+            try:
+                from shared.judge.metrics import accumulate_usage
+                accumulate_usage(task, response)
+            except Exception:
+                pass
         return response.choices[0].message.content
 
     # ========== 提交任务 ==========
@@ -568,6 +583,9 @@ class ConductorAgent:
         if task.status in [TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.FAILED]:
             return f"⚠️ 任务 {task_id} 状态为 {task.status.value}，无法继续"
 
+        self._log_activity("user", f"用户回复任务 {task_id}：{str(user_input)[:300]}",
+                           {"task_id": task_id, "status": task.status.value})
+
         # ========== 确认词检测 ==========
         confirm_words = ["确认", "好的", "结束", "可以", "没问题", "就这样", "ok", "yes", "是", "完成", "行"]
         user_input_clean = user_input.strip().lower()
@@ -581,6 +599,7 @@ class ConductorAgent:
         # ========== 确认词分支 ==========
         if is_pure_confirmation and task.status == TaskStatus.AWAITING_CONFIRMATION:
             log_with_timestamp(self.name, "INFO", f"✅ 检测到确认词，直接完成任务: {task_id}")
+            self._log_activity("complete", f"用户确认完成任务 {task_id}", {"task_id": task_id})
             
             if "complete" not in task.state_path:
                 task.state_path.append("complete")
@@ -688,6 +707,8 @@ class ConductorAgent:
 
                 log_with_timestamp(self.name, "INFO", f"📋 选择状态: {state_id}")
                 self._emit_process(f"📋 选择: {state_id}", "📋")
+                self._log_activity("decision", f"状态决策：{state_id} | {str(decision.get('reasoning',''))[:200]}",
+                                   {"task_id": task_id, "state": state_id})
 
                 # 2. 执行状态（使用动态路由）
                 await self._execute_state(task, state_id, data)
@@ -801,7 +822,7 @@ class ConductorAgent:
 只返回JSON。"""
 
         try:
-            content = await self._call_llm_async(system_prompt, user_prompt)
+            content = await self._call_llm_async(system_prompt, user_prompt, task=task)
             log_with_timestamp(self.name, "INFO", f"LLM 原始响应: {content[:200]}...")
             return self._parse_json(content)
         except Exception as e:
@@ -976,11 +997,15 @@ class ConductorAgent:
                             subtask_id=subtask_id,
                             callback_url=callback_url,
                             user_id=getattr(task, "user_id", "default"),
+                            parent_task_id=getattr(task, "task_id", ""),
                             async_mode=True,
                         )
                         if isinstance(resp, dict) and (resp.get("status") == "accepted" or resp.get("task_id")):
                             submitted = True
                             log_with_timestamp(self.name, "INFO", f"📤 子任务已异步受理: {agent_name}/{child_task_id}")
+                            self._log_activity("call_agent", f"子任务已异步提交并受理：{agent_name} / {child_task_id}",
+                                               {"agent": agent_name, "child_task_id": child_task_id,
+                                                "instruction": instruction[:300]})
                         else:
                             last_submit_error = str(resp.get("error") if isinstance(resp, dict) else resp)
                     except Exception as e:
@@ -1008,6 +1033,10 @@ class ConductorAgent:
         instruction = str(pending.get("instruction") or "")
         result = result if isinstance(result, dict) else {"status": "failed", "error": str(result)}
         content = result.get("message") or result.get("error") or "执行完成"
+        self._log_activity(
+            "call_agent", f"子任务返回：{agent_name} / {pending.get('child_task_id')} → {result.get('status')} | {str(content)[:300]}",
+            {"agent": agent_name, "child_task_id": pending.get("child_task_id"), "status": result.get("status")},
+        )
         task.isolated_memory.append({
             "role": agent_name,
             "content": str(content),
@@ -1064,6 +1093,8 @@ class ConductorAgent:
                 "output_files": output_files or [],
             })
             log_with_timestamp(self.name, "INFO", f"📥 回调已唤醒等待: {task_id} status={status}")
+            self._log_activity("callback", f"收到子任务回调：{task_id} status={status} result={str(result or error or '')[:200]}",
+                               {"child_task_id": task_id, "status": status})
             return True
         task = self._get_task(task_id)
         if not task:
@@ -1196,6 +1227,24 @@ class ConductorAgent:
             recovery.finish_task_checkpoint(self.name, task)
         except Exception:
             pass
+        # 评估者线：Conductor 主任务评分 + 每 20 个主任务自动巡检计数 + 信息流
+        try:
+            if not getattr(task, "_judge_scoring_done", False):
+                task._judge_scoring_done = True
+                from shared.judge.scoring import spawn_task_scoring
+                from shared.judge import triggers
+                res = {
+                    "status": "success" if task.status == TaskStatus.COMPLETED else "failed",
+                    "message": task.final_result or "",
+                    "error": task.error or "",
+                    "task_id": task.task_id,
+                }
+                spawn_task_scoring("conductor", task, res)
+                triggers.register_conductor_task_done(task.task_id)
+                self._log_activity("task_done", f"主任务 {task.task_id} 结束：{res['status']} {str(res['message'] or res['error'])[:200]}",
+                                   {"task_id": task.task_id, "status": res["status"]})
+        except Exception as e:
+            log_with_timestamp(self.name, "WARNING", f"评分/计数触发失败: {e}")
 
     async def resume_interrupted_tasks(self) -> int:
         """系统启动时恢复断电/重启中断的 Conductor 任务（不含等待用户确认的任务）。"""

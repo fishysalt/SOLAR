@@ -305,7 +305,7 @@ class EngineerAgent:
 
     # ========== 统一状态机 + 错误自愈状态机实现 ==========
 
-    async def _call_llm_text(self, system_prompt: str, user_prompt: str, max_tokens: int = 2000) -> str:
+    async def _call_llm_text(self, system_prompt: str, user_prompt: str, max_tokens: int = 2000, task=None) -> str:
         def _sync():
             resp = self.client.chat.completions.create(
                 model=self.model,
@@ -316,6 +316,12 @@ class EngineerAgent:
                 temperature=0.2,
                 max_tokens=max_tokens,
             )
+            if task is not None:
+                try:
+                    from shared.judge.metrics import accumulate_usage
+                    accumulate_usage(task, resp)
+                except Exception:
+                    pass
             return resp.choices[0].message.content or ""
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, _sync)
@@ -399,7 +405,7 @@ class EngineerAgent:
             "请选择下一步状态并只返回 JSON。"
         )
         try:
-            raw = await self._call_llm_text(system_prompt, user_prompt, max_tokens=2200)
+            raw = await self._call_llm_text(system_prompt, user_prompt, max_tokens=2200, task=task)
             decision = self._parse_json_obj(raw)
             if decision is None:
                 log(self.name, "WARNING", "LLM 决策无法解析为 JSON")
@@ -544,8 +550,16 @@ class EngineerAgent:
         except Exception:
             used_categories = []
         if success:
-            return {"status": "success", "message": task.final_result, "task_id": task.task_id, "used_categories": used_categories}
-        return {"status": "failed", "error": task.error, "task_id": task.task_id, "used_categories": used_categories}
+            res = {"status": "success", "message": task.final_result, "task_id": task.task_id, "used_categories": used_categories}
+        else:
+            res = {"status": "failed", "error": task.error, "task_id": task.task_id, "used_categories": used_categories}
+        try:
+            if not getattr(task, "skip_heal", False):
+                from shared.judge.scoring import spawn_task_scoring
+                spawn_task_scoring("engineer", task, res)
+        except Exception:
+            pass
+        return res
 
     def _build_heal_task_memory(self, task: Task, user_id: str, instruction: str, heal_context: Dict[str, Any]) -> None:
         from shared.selfheal.constants import SELFHEAL_GUIDE
@@ -626,6 +640,7 @@ class EngineerAgent:
         attempt_no: int = 1,
         skip_heal: bool = False,
         async_mode: bool = False,
+        parent_task_id: str = "",
     ) -> Dict[str, Any]:
         if not task_id:
             task_id = self._generate_task_id()
@@ -643,6 +658,7 @@ class EngineerAgent:
         task.subtask_id = subtask_id
         task.callback_url = callback_url
         task.async_mode = bool(async_mode)
+        task.parent_task_id = parent_task_id
         self.memory.add_short_term("user", instruction)
         if local_files:
             self.memory.add_short_term("system", f"用户提供了输入文件: {[f.name for f in local_files]}")
@@ -801,6 +817,7 @@ class EngineerAgent:
                 task.heal_context = extra.get("heal_context") if isinstance(extra, dict) else None
                 task.skip_heal = bool(extra.get("skip_heal", False)) if isinstance(extra, dict) else False
                 task.async_mode = bool(extra.get("async_mode", False)) if isinstance(extra, dict) else False
+                task.parent_task_id = extra.get("parent_task_id", "") if isinstance(extra, dict) else ""
                 with self._task_lock:
                     self._tasks[task_id] = task
                 asyncio.create_task(self._resume_one(task_id))

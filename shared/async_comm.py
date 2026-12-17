@@ -227,6 +227,7 @@ async def _run_async_agent_task(agent, params: Dict[str, Any]) -> None:
             skip_heal=bool(params.get("skip_heal", False)),
             attempt_no=int(params.get("attempt_no") or 1),
             repair_id=params.get("repair_id") or "",
+            parent_task_id=params.get("parent_task_id") or "",
             async_mode=True,
         )
     except TypeError:
@@ -263,6 +264,7 @@ async def submit_agent_task_async(
     skip_heal: bool = False,
     attempt_no: int = 1,
     repair_id: str = "",
+    parent_task_id: str = "",
 ) -> Dict[str, Any]:
     """提交子任务并立即返回 accepted；后台执行最终结果落库并回调 Conductor。"""
     try:
@@ -301,6 +303,7 @@ async def submit_agent_task_async(
         "skip_heal": skip_heal,
         "attempt_no": attempt_no,
         "repair_id": repair_id,
+        "parent_task_id": parent_task_id,
     }
     bg = asyncio.create_task(_run_async_agent_task(agent, params))
     _BG_TASKS.add(bg)
