@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
+import os
 
 from conductor.agent import get_conductor
 
@@ -42,6 +43,12 @@ class CancelRequest(BaseModel):
 
 class ReplyRequest(BaseModel):
     message: str
+
+class MemoryDeleteRequest(BaseModel):
+    id: Any
+
+class RagDeleteRequest(BaseModel):
+    filename: str
 
 
 # ========== 创建应用 ==========
@@ -85,10 +92,15 @@ async def get_task(task_id: str):
 
 
 @app.get("/api/tasks/{user_id}")
-async def get_user_tasks(user_id: str):
+async def get_user_tasks(user_id: str, limit: int = 100):
     """获取用户的所有任务（UI轮询用）"""
-    tasks = conductor.get_user_tasks(user_id)
-    return {"tasks": [t.to_dict() for t in tasks]}
+    try:
+        tasks = await asyncio.to_thread(conductor.get_user_tasks, user_id)
+        if limit and int(limit) > 0:
+            tasks = tasks[-int(limit):]
+        return {"tasks": [t.to_dict() for t in tasks]}
+    except Exception as e:
+        return {"tasks": [], "error": str(e)}
 
 
 @app.post("/api/task/cancel")
@@ -196,6 +208,105 @@ async def system_status():
     except Exception as e:
         result["overview_error"] = str(e)
     return result
+
+
+# ========== 轻量只读 API（UI 成为纯前端，不再在 UI 进程实例化 Conductor） ==========
+
+@app.get("/api/memory/permanent")
+async def get_permanent_memory():
+    try:
+        data = getattr(getattr(conductor, "memory", None), "permanent", None)
+        raw = getattr(data, "_data", {}) if data is not None else {}
+        return {"permanent": {str(k): str(v)[:1000] for k, v in (raw or {}).items()}}
+    except Exception as e:
+        return {"permanent": {}, "error": str(e)}
+
+
+@app.get("/api/memory/long-term")
+async def get_long_term_memory(limit: int = 50):
+    try:
+        rows = await asyncio.to_thread(conductor.memory.get_long_term_all, limit)
+        out = []
+        for r in rows or []:
+            if isinstance(r, dict):
+                out.append({
+                    "id": r.get("id"),
+                    "content": str(r.get("content", ""))[:1000],
+                    "category": r.get("category", "general"),
+                    "importance": r.get("importance", 0.5),
+                    "created_at": str(r.get("created_at", "") or ""),
+                })
+        return {"memories": out}
+    except Exception as e:
+        return {"memories": [], "error": str(e)}
+
+
+@app.post("/api/memory/long-term/delete")
+async def delete_long_term_memory(req: MemoryDeleteRequest):
+    try:
+        ok = await asyncio.to_thread(conductor.memory.delete_long_term, req.id)
+        return {"success": bool(ok)}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.get("/api/memory/rag-documents")
+async def get_rag_documents():
+    try:
+        kb = getattr(conductor.memory, "knowledge_base", None)
+        if kb is None:
+            return {"documents": []}
+        docs = await asyncio.to_thread(kb.get_all_documents)
+        out = []
+        for d in docs or []:
+            if isinstance(d, dict):
+                out.append({
+                    "filename": d.get("filename") or d.get("source") or "未知",
+                    "content_preview": str(d.get("content_preview", ""))[:300],
+                    "created_at": str(d.get("created_at", "") or ""),
+                })
+        return {"documents": out}
+    except Exception as e:
+        return {"documents": [], "error": str(e)}
+
+
+@app.post("/api/memory/rag-documents/delete")
+async def delete_rag_document(req: RagDeleteRequest):
+    try:
+        kb = getattr(conductor.memory, "knowledge_base", None)
+        if kb is None:
+            return {"success": False, "error": "知识库不可用"}
+        ok = await asyncio.to_thread(kb.delete_document, req.filename)
+        return {"success": bool(ok)}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+async def _probe_agent(name: str, url: str, timeout: float = 0.8) -> Dict[str, Any]:
+    import requests
+    def _get(path: str):
+        try:
+            r = requests.get(url.rstrip("/") + path, timeout=timeout)
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        return None
+    health = await asyncio.to_thread(_get, "/api/health")
+    result: Dict[str, Any] = {"name": name, "api_url": url, "status": "running" if health and health.get("status") == "ok" else "stopped"}
+    return result
+
+
+@app.get("/api/agents/status")
+async def agents_status():
+    defaults = {
+        "creator": (os.getenv("CREATOR_API_URL") or "http://localhost:7861").rstrip("/"),
+        "scavenger": (os.getenv("SCAVENGER_API_URL") or "http://localhost:7862").rstrip("/"),
+        "engineer": (os.getenv("ENGINEER_API_URL") or "http://localhost:7863").rstrip("/"),
+        "judge": (os.getenv("JUDGE_API_URL") or "http://localhost:7865").rstrip("/"),
+    }
+    results = await asyncio.gather(*[_probe_agent(n, u) for n, u in defaults.items()])
+    return {"agents": {r["name"]: r for r in results}}
 
 
 @app.on_event("startup")

@@ -306,25 +306,7 @@ class ToolRegistry:
         return count
 
     def _load_mcp_tools(self, agent_name: str) -> int:
-        # 1. 查询已有工具
-        try:
-            conn = self._get_mysql_connection()
-            cursor = conn.cursor(pymysql.cursors.DictCursor)
-            cursor.execute("""
-                SELECT * FROM mcp_agent_tools
-                WHERE agent_name = %s AND is_available = TRUE
-            """, (agent_name,))
-            existing_tools = cursor.fetchall()
-            cursor.close()
-            conn.close()
-        except Exception as e:
-            print(f"⚠️ 查询 MCP 工具失败: {e}")
-            return 0
-
-        if existing_tools:
-            return self._register_mcp_tools_from_rows(agent_name, existing_tools)
-
-        # 2. 查询 Server 配置
+        # 1. 查询已启用 Server 配置（唯一权威来源：禁用/删除的 Server 立即失效）
         try:
             conn = self._get_mysql_connection()
             cursor = conn.cursor(pymysql.cursors.DictCursor)
@@ -343,9 +325,27 @@ class ToolRegistry:
             print(f"   ℹ️ Agent '{agent_name}' 没有配置 MCP Server")
             return 0
 
-        # 3. 发现并写入工具
-        total_discovered = 0
+        enabled_names = {c['server_name'] for c in configs}
+        # 2. 查询已有工具，只保留属于启用 Server 的条目
+        try:
+            conn = self._get_mysql_connection()
+            cursor = conn.cursor(pymysql.cursors.DictCursor)
+            cursor.execute("""
+                SELECT * FROM mcp_agent_tools
+                WHERE agent_name = %s AND is_available = TRUE
+            """, (agent_name,))
+            existing_tools = [r for r in cursor.fetchall() if r.get('server_name') in enabled_names]
+            cursor.close()
+            conn.close()
+        except Exception as e:
+            print(f"⚠️ 查询 MCP 工具失败: {e}")
+            existing_tools = []
+        servers_with_tools = {r.get('server_name') for r in existing_tools}
+
+        # 3. 仅为尚无工具行的启用 Server 做发现（已有行则启动时直接加载，调用时按需懒连接）
         for config in configs:
+            if config.get('server_name') in servers_with_tools:
+                continue
             try:
                 if config.get('args') and isinstance(config['args'], str):
                     config['args'] = json.loads(config['args'])
@@ -362,14 +362,10 @@ class ToolRegistry:
                     continue
 
                 self._save_discovered_mcp_tools(agent_name, config, tools)
-                total_discovered += len(tools)
                 print(f"   ✅ 发现并写入 {len(tools)} 个工具 (server: {config['server_name']})")
 
             except Exception as e:
                 print(f"⚠️ 处理 MCP Server {config.get('server_name')} 失败: {e}")
-
-        if total_discovered == 0:
-            return 0
 
         # 4. 重新加载
         try:
@@ -379,7 +375,7 @@ class ToolRegistry:
                 SELECT * FROM mcp_agent_tools
                 WHERE agent_name = %s AND is_available = TRUE
             """, (agent_name,))
-            rows = cursor.fetchall()
+            rows = [r for r in cursor.fetchall() if r.get('server_name') in enabled_names]
             cursor.close()
             conn.close()
             return self._register_mcp_tools_from_rows(agent_name, rows)
