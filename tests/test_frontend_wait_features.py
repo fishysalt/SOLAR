@@ -244,6 +244,129 @@ class FrontendWaitFeaturesTest(unittest.TestCase):
         self.assertTrue(task.isolated_memory)
         self.assertIn("modelstudio_wan_video_fetch_result", task.isolated_memory[-1]["content"])
 
+    def test_wait_handler_auto_fetches_pending_wan26_video(self):
+        from shared.states.handlers.wait import handle_wait
+        wait_estimates.record_total("creator", "task_w2", 120000, mysql_config=_cfg())
+        tool = SimpleNamespace(name="modelstudio_wan_video_fetch_result")
+
+        class FakeTools:
+            def __init__(self):
+                self.tools = [SimpleNamespace(name="modelstudio_image_to_video_wan26_submit_task"), tool]
+                self.calls = []
+
+            def get_agent_tools(self, agent_name):
+                return self.tools
+
+            def get_tool(self, name):
+                return next((t for t in self.tools if t.name == name), None)
+
+            def get_wait_time(self, name):
+                return 0.2
+
+            async def execute(self, name, **kwargs):
+                self.calls.append((name, kwargs))
+                return json.dumps({"task_status": "SUCCEEDED", "video_url": "https://example/video.mp4"}), 0.3
+
+        tools = FakeTools()
+        agent = SimpleNamespace(
+            name="creator", tools=tools,
+            _emit_process=lambda *a, **k: None,
+            _update_task_status=lambda *a, **k: None,
+        )
+        task = SimpleNamespace(task_id="task_w2", isolated_memory=[])
+        wait_estimates.observe_tool_event(
+            task, "creator", "modelstudio_image_to_video_wan26_submit_task", {},
+            '{"task_id":"vid-123","task_status":"PENDING"}', True, 0.1,
+        )
+        self.assertIsNotNone(getattr(task, "_pending_async_job", None))
+        sleeps = []
+
+        async def fake_sleep(sec):
+            sleeps.append(sec)
+
+        with patch("shared.states.handlers.wait.asyncio.sleep", side_effect=fake_sleep):
+            asyncio.run(handle_wait(agent, task, {"tool_name": "modelstudio_wan_video_fetch_result"}))
+        self.assertEqual(sleeps, [120.0])
+        self.assertEqual(tools.calls, [("modelstudio_wan_video_fetch_result", {"task_id": "vid-123"})])
+        self.assertIsNone(getattr(task, "_pending_async_job", None))
+        self.assertTrue(any(m.get("role") == "tool" and "SUCCEEDED" in str(m.get("content")) for m in task.isolated_memory))
+        self.assertIn("任务已完成", task.isolated_memory[-1]["content"])
+        self.assertIn("不要再次 wait", task.isolated_memory[-1]["content"])
+
+    def test_wait_handler_auto_fetches_pending_generic_async_tool(self):
+        from shared.states.handlers.wait import handle_wait
+        wait_estimates.record_async_total("creator", "task_g0", 90000, "demo_fetch_result", mysql_config=_cfg())
+        fetch_tool = SimpleNamespace(name="demo_fetch_result")
+
+        class FakeTools:
+            def __init__(self):
+                self.tools = [SimpleNamespace(name="demo_submit_task"), fetch_tool]
+                self.calls = []
+
+            def get_agent_tools(self, agent_name):
+                return self.tools
+
+            def get_tool(self, name):
+                return next((t for t in self.tools if t.name == name), None)
+
+            def get_wait_time(self, name):
+                return 0.3
+
+            async def execute(self, name, **kwargs):
+                self.calls.append((name, kwargs))
+                return json.dumps({"task_status": "SUCCEEDED", "result_url": "https://example/out.mp4"}), 0.2
+
+        tools = FakeTools()
+        agent = SimpleNamespace(
+            name="creator", tools=tools,
+            _emit_process=lambda *a, **k: None,
+            _update_task_status=lambda *a, **k: None,
+        )
+        task = SimpleNamespace(task_id="task_g", isolated_memory=[])
+        wait_estimates.observe_tool_event(
+            task, "creator", "demo_submit_task", {},
+            '{"task_id":"gen-456","status":"PENDING"}', True, 0.1,
+        )
+        self.assertEqual((getattr(task, "_pending_async_job", {}) or {}).get("task_id"), "gen-456")
+        sleeps = []
+
+        async def fake_sleep(sec):
+            sleeps.append(sec)
+
+        with patch("shared.states.handlers.wait.asyncio.sleep", side_effect=fake_sleep):
+            asyncio.run(handle_wait(agent, task, {"tool_name": "demo_fetch_result"}))
+        self.assertEqual(sleeps, [90.0])
+        self.assertEqual(tools.calls, [("demo_fetch_result", {"task_id": "gen-456"})])
+        self.assertIsNone(getattr(task, "_pending_async_job", None))
+        conn = _conn()
+        cur = conn.cursor()
+        cur.execute("SELECT tool_name FROM agent_tool_timings WHERE task_id='task_g'")
+        keys = [r["tool_name"] for r in cur.fetchall()]
+        cur.close()
+        conn.close()
+        self.assertIn("async_total:demo_fetch_result", keys)
+
+    def test_judge_wait_description_covers_generic_async_tool(self):
+        wait_estimates.record_total("creator", "task_j2", 150000, mysql_config=_cfg())
+        wait_estimates.record_async_total("creator", "task_j2", 90000, "demo_fetch_result", mysql_config=_cfg())
+        ests = wait_estimates.list_async_estimates("creator", limit=8, mysql_config=_cfg())
+        keys = [e.get("tool_key") for e in ests]
+        self.assertIn("wan26_video_total", keys)
+        self.assertIn("async_total:demo_fetch_result", keys)
+        res = wait_estimates.refresh_creator_wait_state(21, mysql_config=_cfg())
+        self.assertTrue(res.get("ok"), res)
+        self.assertTrue(res.get("changed"))
+        conn = _conn()
+        cur = conn.cursor()
+        cur.execute("SELECT description FROM agent_states WHERE agent_name='creator' AND state_id='wait'")
+        desc = cur.fetchone()["description"]
+        cur.close()
+        conn.close()
+        self.assertIn("Wan26 视频生成等待指导", desc)
+        self.assertIn("modelstudio_wan_video_fetch_result", desc)
+        self.assertIn("demo_fetch_result", desc)
+        self.assertIn("自动调用 fetch/query", desc)
+
     def test_langfuse_reporting_disabled(self):
         from shared.tools import tracing
         self.assertFalse(tracing.LANGFUSE_REPORTING_ENABLED)

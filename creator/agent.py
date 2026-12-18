@@ -869,7 +869,7 @@ class CreatorAgent:
 - 如果调用工具（call_tool）且结果需要保存到本地，默认输出目录为 "E:\Agents\SOLAR_MA\creator\data\output"。
 - 如果任务完成并返回链接（reply），请确保返回完整的链接，包括所有权限参数（如 expired=xxx）。
 - 完成任务需要外部能力（如读取/写入文件、访问环境信息）时，必须优先选择 call_tool 调用工具（即使不确定工具是否存在，也按最贴切的 tool_name 与 args 尝试；系统会记录能力缺口并自动补齐）。
-- 长耗时异步工具（尤其 Wan26 视频生成）：submit 后先调用 fetch/query 工具查看状态；若返回 PENDING/RUNNING，再选择 wait 并按状态描述中的等待估计填写 data.wait_time；等待结束后下一轮必须再次调用 fetch_result 查询结果，禁止连续多次只选 wait 而不查询。
+- 长耗时异步工具（尤其 Wan26 视频生成）：submit 后先调用 fetch/query 工具查看状态；若返回 PENDING/RUNNING，再选择 wait 并按状态描述中的等待估计填写 data.wait_time；等待处理器会在等待结束后自动调用 fetch/query 并把真实结果写入上下文；你下一轮必须基于最新工具结果决定 reply 或继续等待，禁止无视结果连续多次只选 wait。
 - 不要编造需要从环境/文件获得的数据；没有证据时尝试调用工具。
 - 当任务要求读写“工作区文件”时，文件路径使用相对路径（如 out.txt），不要拼接 data/output 目录或绝对路径。
 - 只返回JSON，不要附加其他文字。"""
