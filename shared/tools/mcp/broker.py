@@ -139,7 +139,8 @@ def _read_only_tool(tool_name: str, description: str = "") -> bool:
         return False
     prefixes = ("describe", "get", "list", "query", "search", "read", "fetch", "lookup",
                 "find", "check", "weather", "maps_", "amap_", "websearch", "web_search",
-                "copyright", "internet")
+                "copyright", "internet", "convert_", "dict_", "ocr_parse",
+                "analyze_", "calculate_", "text_", "regex_", "json_")
     return low.startswith(prefixes) or low in ("websearch", "amap_weather_query")
 
 
@@ -713,9 +714,14 @@ class MCPBroker:
     def _register_to_agent(self, target_agent: str, provider: str, server_ref: str,
                            server_name: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
         """写入目标 Agent 的 MCP 配置/工具，并尽力触发目标 Agent 热重载。"""
-        if target_agent not in ("creator", "scavenger", "engineer", "conductor"):
+        try:
+            from shared.agent_catalog import is_registered_agent
+            allowed_target = is_registered_agent(target_agent)
+        except Exception:
+            allowed_target = target_agent in ("creator", "scavenger", "engineer", "conductor", "analyst")
+        if not allowed_target:
             return {"ok": False, "error": f"非法目标 Agent: {target_agent}"}
-        prefix = "BL_" if provider == "bailian" else "TC_"
+        prefix = "BL_" if provider == "bailian" else ("TC_" if provider == "tencent" else "LOCAL_")
         db_server = (prefix + re.sub(r"[^A-Za-z0-9_]", "_", server_ref))[:50]
         tools = cfg.get("tools") or []
         try:
@@ -780,7 +786,16 @@ class MCPBroker:
             "scavenger": _field(env, "SCAVENGER_API_URL") or "http://localhost:7862",
             "engineer": _field(env, "ENGINEER_API_URL") or "http://localhost:7863",
             "conductor": _field(env, "CONDUCTOR_API_URL") or "http://localhost:7860",
+            "analyst": _field(env, "ANALYST_API_URL") or "http://localhost:7864",
         }
+        if target_agent not in urls:
+            try:
+                from shared.agent_catalog import resolve_agent_api_url
+                resolved = resolve_agent_api_url(target_agent)
+                if resolved:
+                    urls[target_agent] = resolved
+            except Exception:
+                pass
         url = urls.get(target_agent)
         if not url:
             return False
@@ -829,7 +844,7 @@ class MCPBroker:
         return {"ok": False, "error": "未找到并获取到合适的 MCP 能力: " + " | ".join(errors[:4]), "query": q}
 
     def rollback(self, target_agent: str, provider: str, server_ref: str) -> Dict[str, Any]:
-        prefix = "BL_" if provider == "bailian" else "TC_"
+        prefix = "BL_" if provider == "bailian" else ("TC_" if provider == "tencent" else "LOCAL_")
         db_server = (prefix + re.sub(r"[^A-Za-z0-9_]", "_", server_ref))[:50]
         try:
             _ensure_broker_tables()

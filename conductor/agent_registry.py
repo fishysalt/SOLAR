@@ -55,7 +55,32 @@ class AgentRegistry:
         
         self._session: Optional[aiohttp.ClientSession] = None
         
+        self._refresh_config()
         print("📋 Agent 注册表已初始化")
+
+    def _refresh_config(self):
+        """从共享 Agent 目录刷新（支持 Analyst 及 Engineer 动态创建的同级子 Agent）。"""
+        try:
+            from shared.agent_catalog import list_agents
+            out = {}
+            for a in list_agents():
+                name = a.get("name")
+                if not name or name in ("conductor", "judge"):
+                    continue
+                if a.get("kind") not in ("functional", "support"):
+                    continue
+                out[name] = {
+                    "name": name,
+                    "display_name": a.get("display_name") or name,
+                    "api_port": int(a.get("api_port") or 0),
+                    "ui_port": int(a.get("ui_port") or 0),
+                    "capabilities": list(a.get("capabilities") or []),
+                    "description": a.get("description") or "",
+                }
+            if out:
+                self._config = out
+        except Exception:
+            pass
     
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -64,23 +89,33 @@ class AgentRegistry:
     
     def get_agent_config(self, agent_name: str) -> Optional[Dict]:
         """获取 Agent 配置"""
+        self._refresh_config()
         return self._config.get(agent_name)
     
     def get_all_agents(self) -> List[Dict]:
         """获取所有 Agent 配置"""
+        self._refresh_config()
         return list(self._config.values())
 
     def get_subagent_prompt_summary(self) -> str:
         """供 Conductor 提示词动态注入的当前可调度子 Agent 信息。"""
+        self._refresh_config()
         lines = []
-        for name in ("creator", "scavenger", "engineer"):
-            cfg = self._config.get(name) or {}
-            lines.append(f"- {name}（{cfg.get('display_name', name)}）：{cfg.get('description', '')}")
+        try:
+            from shared.agent_catalog import list_agents
+            specs = [a for a in list_agents() if a.get("kind") in ("functional", "support") and a.get("name") not in ("conductor", "judge")]
+            for a in specs:
+                lines.append(f"- {a.get('name')}（{a.get('display_name') or a.get('name')}）：{a.get('description') or ''}")
+        except Exception:
+            for name in ("creator", "scavenger", "analyst", "engineer"):
+                cfg = self._config.get(name) or {}
+                lines.append(f"- {name}（{cfg.get('display_name', name)}）：{cfg.get('description', '')}")
         lines.append("- judge（Judge）：后台评估者，负责评分、巡检与自动优化；由系统后台触发，不通过 call_agent 调度")
         return "\n".join(lines)
     
     def get_api_url(self, agent_name: str) -> Optional[str]:
         """获取 Agent 的 API URL"""
+        self._refresh_config()
         config = self._config.get(agent_name)
         if config:
             return f"http://localhost:{config['api_port']}"
@@ -88,6 +123,7 @@ class AgentRegistry:
     
     def get_ui_url(self, agent_name: str) -> Optional[str]:
         """获取 Agent 的 UI URL"""
+        self._refresh_config()
         config = self._config.get(agent_name)
         if config:
             return f"http://localhost:{config['ui_port']}"
@@ -106,6 +142,7 @@ class AgentRegistry:
                 "capabilities": list (if available)
             }
         """
+        self._refresh_config()
         config = self._config.get(agent_name)
         if not config:
             return {
@@ -187,6 +224,7 @@ class AgentRegistry:
         
         支持 task_id 和 callback_url，让子Agent可以主动汇报
         """
+        self._refresh_config()
         config = self._config.get(agent_name)
         if not config:
             return {
@@ -265,6 +303,7 @@ class AgentRegistry:
     # ========== 新增：取消任务方法 ==========
     async def cancel_task(self, agent_name: str, task_id: str) -> Dict[str, Any]:
         """通知子Agent取消任务"""
+        self._refresh_config()
         config = self._config.get(agent_name)
         if not config:
             return {"status": "error", "error": f"未知 Agent: {agent_name}"}

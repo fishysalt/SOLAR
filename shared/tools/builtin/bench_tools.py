@@ -141,4 +141,5 @@ BENCH_TOOLS = [
 DEFAULT_AGENT_TOOL_NAMES = {
     "creator": ["calculator", "text_stats", "sorted_words", "text_transform"],
     "scavenger": ["calculator", "text_stats", "sorted_words", "text_transform"],
+    "analyst": ["calculator", "text_stats", "sorted_words", "text_transform"],
 }

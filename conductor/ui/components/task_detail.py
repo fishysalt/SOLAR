@@ -35,6 +35,7 @@ def create_task_detail(
         "completed": {"icon": "✅", "color": "green", "label": "已完成"},
         "failed": {"icon": "❌", "color": "red", "label": "失败"},
         "cancelled": {"icon": "⏹️", "color": "gray", "label": "已取消"},
+        "awaiting_confirmation": {"icon": "⏳", "color": "amber", "label": "等待确认"},
     }
     config = status_config.get(status, {"icon": "❓", "color": "gray", "label": "未知"})
     

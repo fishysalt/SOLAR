@@ -463,10 +463,15 @@ def maintain_all_rag(
     eval_no: int = 0,
     mysql_config=None,
 ) -> List[Dict[str, Any]]:
-    agents = agents or ["conductor", "creator", "scavenger", "engineer"]
+    try:
+        from shared.agent_catalog import agent_names as _catalog_agent_names
+        valid_agents = _catalog_agent_names(include_judge=False, mysql_config=mysql_config)
+    except Exception:
+        valid_agents = ["conductor", "creator", "scavenger", "engineer", "analyst"]
+    agents = agents or valid_agents
     results = []
     for a in agents:
-        if a not in ("conductor", "creator", "scavenger", "engineer"):
+        if a not in valid_agents:
             continue
         try:
             exp_store.ensure_agent_experience_schema(a, mysql_config)

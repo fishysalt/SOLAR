@@ -112,8 +112,13 @@ def verify_and_register_local_tool(
         return {"ok": False, "error": "生成工具必须定义 def run(**kwargs)"}
 
     agents = plan.get("target_agents")
+    try:
+        from shared.agent_catalog import functional_agent_names
+        supported_targets = set(functional_agent_names())
+    except Exception:
+        supported_targets = {"creator", "scavenger", "analyst"}
     if not isinstance(agents, list) or target_agent not in agents:
-        agents = [target_agent] if target_agent in ("creator", "scavenger") else (agents if isinstance(agents, list) else [target_agent])
+        agents = [target_agent] if target_agent in supported_targets else (agents if isinstance(agents, list) else [target_agent])
     try:
         raw = generate_local_tool(
             name=name, description=description, code=code, parameters=parameters,

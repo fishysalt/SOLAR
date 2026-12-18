@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pymysql
 
 from shared.config import get_mysql_config
-from .taxonomy import AGENTS, category_for_tool, default_categories, default_keywords
+from .taxonomy import AGENTS, category_for_tool, default_categories, default_keywords, is_valid_agent
 
 _SCHEMA_ENSURED: set = set()
 _SCHEMA_LOCK = threading.Lock()
@@ -30,7 +30,7 @@ def _normalize_category(category: Optional[str]) -> str:
 
 
 def _agent(agent: str) -> str:
-    if agent not in AGENTS:
+    if not is_valid_agent(agent):
         raise ValueError(f"unsupported experience agent: {agent}")
     return agent
 

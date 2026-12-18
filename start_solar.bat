@@ -66,10 +66,11 @@ echo   3. 仅启动 Creator（API + UI）
 echo   4. 仅启动 Scavenger（API + UI）
 echo   5. 仅启动 Engineer（API + UI）
 echo   6. 仅启动 Judge（API）
-echo   7. 核心四件套（Conductor + Creator + Scavenger + Engineer，不含 Judge）
+echo   7. 核心五件套（Conductor + Creator + Scavenger + Analyst + Engineer，不含 Judge）
 echo   8. 全部仅启动 API（不启动任何 UI）
 echo   9. 仅启动 Conductor API（不启动 UI）
 echo  10. 查看服务列表 / 端口占用 / 关键环境变量状态
+echo  11. 仅启动 Analyst（API + UI）
 echo   0. 退出
 echo ============================================================
 set "CHOICE="
@@ -110,7 +111,7 @@ if "%CHOICE%"=="6" (
     goto run
 )
 if "%CHOICE%"=="7" (
-    set "LAUNCH_ARGS=--conductor --creator --scavenger --engineer"
+    set "LAUNCH_ARGS=--conductor --creator --scavenger --analyst --engineer"
     set "OPEN_URL=http://localhost:7960"
     goto run
 )
@@ -123,6 +124,11 @@ if "%CHOICE%"=="9" (
     goto run
 )
 if "%CHOICE%"=="10" goto status
+if "%CHOICE%"=="11" (
+    set "LAUNCH_ARGS=--analyst"
+    set "OPEN_URL=http://localhost:7964"
+    goto run
+)
 echo.
 echo [提示] 无效选项，请重新输入。
 ping -n 2 127.0.0.1 >nul
@@ -134,7 +140,7 @@ echo ============================================================
 echo SOLAR_MA 服务与端口状态
 echo ============================================================
 echo --- 监听端口 ---
-for %%P in (7860 7861 7862 7863 7865 7960 7961 7962 7963) do (
+for %%P in (7860 7861 7862 7863 7864 7865 7960 7961 7962 7963 7964) do (
     netstat -ano -p TCP | findstr /R /C:":%%P .*LISTENING" >nul
     if errorlevel 1 (
         echo   端口 %%P : 空闲
@@ -161,6 +167,7 @@ echo   Conductor: http://localhost:7960
 echo   Creator:   http://localhost:7961
 echo   Scavenger: http://localhost:7962
 echo   Engineer:  http://localhost:7963
+echo   Analyst:   http://localhost:7964
 echo.
 if defined PRESET_CHOICE exit /b 0
 pause

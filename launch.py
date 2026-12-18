@@ -23,8 +23,31 @@ AGENT_PORTS = {
     "creator": {"api": 7861, "ui": 7961},
     "scavenger": {"api": 7862, "ui": 7962},
     "engineer": {"api": 7863, "ui": 7963},
+    "analyst": {"api": 7864, "ui": 7964},
 }
 JUDGE_API_PORT = 7865
+
+
+def _catalog_agents():
+    try:
+        from shared.agent_catalog import list_agents
+        return {a["name"]: a for a in list_agents() if a.get("name")}
+    except Exception:
+        return {
+            "conductor": {"name": "conductor", "kind": "conductor", "api_port": 7860, "ui_port": 7960},
+            "creator": {"name": "creator", "kind": "functional", "api_port": 7861, "ui_port": 7961},
+            "scavenger": {"name": "scavenger", "kind": "functional", "api_port": 7862, "ui_port": 7962},
+            "engineer": {"name": "engineer", "kind": "support", "api_port": 7863, "ui_port": 7963},
+            "analyst": {"name": "analyst", "kind": "functional", "api_port": 7864, "ui_port": 7964},
+            "judge": {"name": "judge", "kind": "judge", "api_port": 7865, "ui_port": 0},
+        }
+
+
+def _agent_ports(agent_name: str):
+    spec = _catalog_agents().get(agent_name)
+    if spec and spec.get("api_port"):
+        return {"api": int(spec.get("api_port") or 0), "ui": int(spec.get("ui_port") or 0)}
+    return AGENT_PORTS.get(agent_name)
 
 
 # ========== 启动函数 ==========
@@ -47,11 +70,11 @@ def _uvicorn_reload_enabled() -> bool:
 
 def start_agent(agent_name: str, start_api: bool = True, start_ui: bool = True):
     """启动单个Agent的两个服务"""
-    if agent_name not in AGENT_PORTS:
+    ports = _agent_ports(agent_name)
+    if not ports:
         print(f"❌ 未知Agent: {agent_name}")
         return []
 
-    ports = AGENT_PORTS[agent_name]
     processes = []
 
     # 启动 FastAPI
@@ -74,7 +97,8 @@ def start_agent(agent_name: str, start_api: bool = True, start_ui: bool = True):
         time.sleep(1.5)
 
     # 启动 NiceGUI UI
-    if start_ui:
+    ui_entry = PROJECT_ROOT / agent_name / "ui" / "app.py"
+    if start_ui and ui_entry.exists() and ports.get("ui"):
         print(f"🖥️ 启动 {agent_name} UI (端口 {ports['ui']})...")
         ui_proc = subprocess.Popen(
             [
@@ -181,6 +205,14 @@ def print_summary(processes):
     print("📡 Engineer API:   http://localhost:7863")
     print("🖥️  Engineer UI:    http://localhost:7963")
     print("")
+    for a in _catalog_agents().values():
+        if a.get("name") in ("conductor", "creator", "scavenger", "engineer", "judge"):
+            continue
+        if a.get("api_port"):
+            print(f"📡 {a['name']} API:    http://localhost:{a['api_port']}")
+        if a.get("ui_port"):
+            print(f"🖥️  {a['name']} UI:     http://localhost:{a['ui_port']}")
+        print("")
     print("📡 Judge API:      http://localhost:7865")
     print("=" * 60)
     print("💡 按 Ctrl+C 停止所有服务")
@@ -196,6 +228,8 @@ def main():
     parser.add_argument("--creator", action="store_true", help="仅启动 Creator")
     parser.add_argument("--scavenger", action="store_true", help="仅启动 Scavenger")
     parser.add_argument("--engineer", action="store_true", help="仅启动 Engineer")
+    parser.add_argument("--analyst", action="store_true", help="仅启动 Analyst")
+    parser.add_argument("--agent", action="append", default=[], help="按 Agent 名称启动（支持动态创建的 Agent，可重复）")
     parser.add_argument("--judge", action="store_true", help="仅启动 Judge 评估者")
     parser.add_argument("--api-only", action="store_true", help="只启动 FastAPI，不启动 UI")
     parser.add_argument("--ui-only", action="store_true", help="只启动 UI，不启动 FastAPI")
@@ -205,11 +239,9 @@ def main():
 
     if args.list:
         print("📋 可用服务:")
-        print("   🎵 conductor  - 主控Agent (API: 7860, UI: 7960)")
-        print("   ✨ creator    - 内容生成 (API: 7861, UI: 7961)")
-        print("   🔍 scavenger  - 信息收集 (API: 7862, UI: 7962)")
-        print("   🔧 engineer   - 自进化引擎 (API: 7863, UI: 7963)")
-        print("   ⚖️ judge      - 评估者     (API: 7865)")
+        for a in _catalog_agents().values():
+            print(f"   {a.get('display_name') or a['name']:<14} - {a.get('description', '')} "
+                  f"(API: {a.get('api_port', 0)}, UI: {a.get('ui_port', 0)})")
         return
 
     # 确定启动哪些Agent
@@ -218,7 +250,16 @@ def main():
     start_ui = not args.api_only
 
     if args.all:
-        agents_to_start = ["conductor", "creator", "scavenger", "engineer", "judge"]
+        catalog = _catalog_agents()
+        agents_to_start = ["conductor"]
+        for name in ("creator", "scavenger", "analyst", "engineer"):
+            if name in catalog:
+                agents_to_start.append(name)
+        for name, spec in catalog.items():
+            if spec.get("kind") == "functional" and name not in agents_to_start:
+                agents_to_start.append(name)
+        if "judge" in catalog or "judge" not in agents_to_start:
+            agents_to_start.append("judge")
     else:
         selected = []
         if args.conductor:
@@ -229,10 +270,19 @@ def main():
             selected.append("scavenger")
         if args.engineer:
             selected.append("engineer")
+        if args.analyst:
+            selected.append("analyst")
         if args.judge:
             selected.append("judge")
+        for n in args.agent:
+            n = str(n or "").strip()
+            if n and n in _catalog_agents() and n not in selected:
+                selected.append(n)
         # 保持固定启动顺序；支持组合多个参数
-        order = ["conductor", "creator", "scavenger", "engineer", "judge"]
+        order = ["conductor", "creator", "scavenger", "analyst", "engineer", "judge"]
+        for n in selected:
+            if n not in order:
+                order.append(n)
         agents_to_start = [a for a in order if a in selected] if selected else ["conductor"]
 
     all_processes = []

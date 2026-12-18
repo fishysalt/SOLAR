@@ -19,7 +19,26 @@ class AgentHTTPClient:
         self._agents: Dict[str, str] = {}
         for name, port in self.HARDCODED_AGENTS.items():
             self._agents[name] = f"http://localhost:{port}"
+        self._refresh_agents()
         print(f"📡 HTTP 客户端初始化，已注册 Agent: {list(self._agents.keys())}")
+
+    def _refresh_agents(self):
+        try:
+            from shared.agent_catalog import list_agents
+            for a in list_agents():
+                if a.get("kind") not in ("functional", "support"):
+                    continue
+                name = a.get("name")
+                if not name:
+                    continue
+                env_url = __import__("os").getenv(f"{str(name).upper()}_API_URL")
+                port = int(a.get("api_port") or 0)
+                if env_url:
+                    self._agents[name] = env_url.rstrip("/")
+                elif port:
+                    self._agents[name] = f"http://localhost:{port}"
+        except Exception:
+            pass
     
     def register_agent(self, name: str, port: int):
         self._agents[name] = f"http://localhost:{port}"
@@ -31,9 +50,11 @@ class AgentHTTPClient:
             print(f"📡 注销 Agent: {name}")
     
     def is_registered(self, name: str) -> bool:
+        self._refresh_agents()
         return name in self._agents
     
     def get_registered_agents(self) -> list:
+        self._refresh_agents()
         return list(self._agents.keys())
     
     async def _get_session(self) -> aiohttp.ClientSession:
@@ -49,6 +70,7 @@ class AgentHTTPClient:
         **kwargs  # ← 支持额外参数（task_id等），未来扩展用
     ) -> Dict[str, Any]:
         """发送任务到从 Agent"""
+        self._refresh_agents()
         if agent_name not in self._agents:
             return {
                 "status": "error", 
@@ -90,6 +112,7 @@ class AgentHTTPClient:
             return {"status": "error", "error": f"连接失败: {str(e)}"}
     
     async def get_status(self, agent_name: str) -> Dict[str, Any]:
+        self._refresh_agents()
         if agent_name not in self._agents:
             return {"status": "error", "error": f"Agent {agent_name} 未注册"}
         

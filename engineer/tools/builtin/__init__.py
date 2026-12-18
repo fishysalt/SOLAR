@@ -26,6 +26,7 @@ from .error_fixer import (
 
 from .tool_gen import TOOL_GEN_TOOLS
 from .mcp_market import MCP_MARKET_TOOLS
+from .agent_factory import AGENT_FACTORY_TOOLS
 
 ENGINEER_BUILTIN_TOOLS = [
     # 记忆操作
@@ -49,4 +50,6 @@ ENGINEER_BUILTIN_TOOLS = [
     *TOOL_GEN_TOOLS,
     # MCP 能力市场（百炼/腾讯云按需获取与调用）
     *MCP_MARKET_TOOLS,
+    # 同级子 Agent 创建 / 审查请求 / 列表
+    *AGENT_FACTORY_TOOLS,
 ]

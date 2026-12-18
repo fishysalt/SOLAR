@@ -26,7 +26,23 @@ from evolution.experience import (
 _in_progress: set = set()
 _lock = asyncio.Lock()
 
-SUPPORTED_TOOL_AGENTS = ("creator", "scavenger")
+class _SupportedToolAgents:
+    def __contains__(self, item):
+        try:
+            from shared.agent_catalog import functional_agent_names
+            return str(item) in functional_agent_names()
+        except Exception:
+            return item in ("creator", "scavenger", "analyst")
+
+    def __iter__(self):
+        try:
+            from shared.agent_catalog import functional_agent_names
+            return iter(functional_agent_names())
+        except Exception:
+            return iter(("creator", "scavenger", "analyst"))
+
+
+SUPPORTED_TOOL_AGENTS = _SupportedToolAgents()
 WORKSPACE_DEFAULT = str((ROOT / "evolution_runs" / "workspace").resolve()).replace("\\", "/")
 
 

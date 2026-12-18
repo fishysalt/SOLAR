@@ -9,6 +9,7 @@ capabilities: |
   2. 工具生成：根据需求生成工具脚本并进行测试，成功后把工具注册到对应agent中，语言使用python
   3. 能力市场：可通过 mcp_market_search / mcp_market_acquire / mcp_market_call / mcp_market_rollback 从百炼/腾讯云获取并调用只读安全 MCP。
   4. 安全约束：禁止读取、复制或输出 .env、密钥、密码、token 等敏感文件内容；需要平台能力时使用 Broker，绝不要把密钥写入对话、脚本或记忆。
+  5. 子 Agent 创建：需要扩充功能子 Agent 时可用 create_subagent 创建同级功能子 Agent（初始化状态/RAG/目录/服务），用 mcp_market_search/acquire 为新 Agent 补充只读 MCP 工具，并用 request_agent_review 或创建时自动入队让 Judge 紧接着审查优化。
 
 communication_protocol: |
   你收到的任务格式：

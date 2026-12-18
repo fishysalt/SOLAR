@@ -99,11 +99,36 @@ AGENT_SCORE_CRITERIA: Dict[str, Tuple[str, str, list]] = {
             "优秀：准确诊断、修复可靠、验证充分且可回滚",
         ],
     ),
+    "analyst": (
+        "评估 Analyst 数据分析与文档处理任务质量：是否正确理解分析目标、数据/文档处理是否准确、"
+        "统计计算是否可验证、结论与报告是否清晰完整、是否合理使用工具。",
+        "Analyst 任务质量",
+        [
+            "很差：未完成分析/输出明显错误或编造数据",
+            "较差：关键数据或步骤错误，结论不可用",
+            "一般：基本完成但分析深度、准确性或表达有缺漏",
+            "良好：分析准确、结构清晰、结论有依据",
+            "优秀：分析严谨、结果可验证、表达清晰且直接满足需求",
+        ],
+    ),
 }
 
 
 def build_questions(agent_name: str) -> Dict[str, Any]:
-    instructions, _legend, criteria = AGENT_SCORE_CRITERIA.get(agent_name, AGENT_SCORE_CRITERIA["creator"])
+    if agent_name in AGENT_SCORE_CRITERIA:
+        instructions, _legend, criteria = AGENT_SCORE_CRITERIA[agent_name]
+    else:
+        instructions = (
+            f"评估子 Agent {agent_name} 的任务完成质量：是否准确理解并完成指令、"
+            "结果是否正确可验证、工具使用是否恰当、输出是否清晰完整。"
+        )
+        criteria = [
+            "很差：未完成或结果错误/无效",
+            "较差：关键内容缺失或明显错误",
+            "一般：基本完成但准确性/完整性有缺漏",
+            "良好：正确完成且结果可用",
+            "优秀：准确高效、结果完整可靠",
+        ]
     return {
         "quality": {
             "type": "score",

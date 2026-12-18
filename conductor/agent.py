@@ -1,6 +1,7 @@
 """Conductor 核心逻辑 - ReAct异步任务系统（统一框架版，状态驱动）"""
 
 import json
+import os
 import yaml
 import re
 import time
@@ -51,6 +52,7 @@ class Task:
         self.isolated_memory: List[Dict[str, str]] = []
         self.final_result = None
         self.error = None
+        self.awaiting_since = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -65,7 +67,9 @@ class Task:
             "updated_at": self.updated_at.isoformat(),
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
             "iteration": self.iteration_count,
-            "memory_count": len(self.isolated_memory)
+            "memory_count": len(self.isolated_memory),
+            "awaiting_since": self.awaiting_since.isoformat() if getattr(self, "awaiting_since", None) else None,
+            "awaiting_timeout_s": awaiting_confirmation_timeout(),
         }
 
 
@@ -83,6 +87,14 @@ PROMPT_SUMMARIZE = """你是一个信息筛选助手。以下是用户最近完�
 2. 如果没有任何信息对当前任务有帮助，只返回"无"
 3. 输出简洁，不超过150字
 """
+
+
+def awaiting_confirmation_timeout() -> float:
+    """等待用户确认的超时秒数（默认 300 秒；设置为 0 可关闭自动结束）。"""
+    try:
+        return max(0.0, float(os.getenv("SOLAR_AWAITING_CONFIRMATION_TIMEOUT", "300")))
+    except Exception:
+        return 300.0
 
 
 # ========== ConductorAgent 主类 ==========
@@ -139,6 +151,7 @@ class ConductorAgent:
         self._task_counter = 0
         self._task_lock = threading.Lock()
         self._pending_subtasks: Dict[str, asyncio.Future] = {}
+        self._auto_complete_timers: Dict[str, Any] = {}
 
         self.api_host = "localhost"
         self.api_port = 7860
@@ -612,6 +625,8 @@ class ConductorAgent:
         if is_pure_confirmation and task.status == TaskStatus.AWAITING_CONFIRMATION:
             log_with_timestamp(self.name, "INFO", f"✅ 检测到确认词，直接完成任务: {task_id}")
             self._log_activity("complete", f"用户确认完成任务 {task_id}", {"task_id": task_id})
+            self._cancel_auto_complete(task_id)
+            task.awaiting_since = None
             
             if "complete" not in task.state_path:
                 task.state_path.append("complete")
@@ -619,11 +634,11 @@ class ConductorAgent:
             # 直接执行完成（使用 asyncio.create_task，因为此时可能在事件循环中）
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(self._handle_complete(task, {"reasoning": "用户确认结束"}))
+                loop.create_task(self._complete_awaiting_task(task_id, reason="用户确认结束", by="user_reply"))
             except RuntimeError:
                 # 如果没有运行中的事件循环，使用线程
                 def _run_complete():
-                    asyncio.run(self._handle_complete(task, {"reasoning": "用户确认结束"}))
+                    asyncio.run(self._complete_awaiting_task(task_id, reason="用户确认结束", by="user_reply"))
                 threading.Thread(target=_run_complete, daemon=True).start()
             
             return f"✅ 任务 {task_id} 已确认完成。\n\n结果：{task.final_result or '无结果'}"
@@ -633,6 +648,8 @@ class ConductorAgent:
         log_with_timestamp(self.name, "INFO", f"📝 用户回复: {user_input[:50]}...")
         
         # 追加用户回复到记忆
+        self._cancel_auto_complete(task_id)
+        task.awaiting_since = None
         task.isolated_memory.append({"role": "user", "content": user_input})
         
         # 重置迭代和等级
@@ -669,6 +686,9 @@ class ConductorAgent:
             return
 
         self._update_task_status(task_id, TaskStatus.RUNNING)
+        self._cancel_auto_complete(task_id)
+        task.awaiting_since = None
+        task._completing = False
         self._emit_process(f"▶️ 执行任务: {task_id[:12]}...", "🚀")
         log_with_timestamp(self.name, "INFO", f"▶️ _execute_task 开始: {task_id}, 迭代: {task.iteration_count}")
 
@@ -740,6 +760,11 @@ class ConductorAgent:
                 if task.status in [TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.AWAITING_CONFIRMATION]:
                     log_with_timestamp(self.name, "INFO", f"⏹️ 任务状态变化: {task.status.value}，结束循环")
                     break
+
+            if task.status == TaskStatus.AWAITING_CONFIRMATION:
+                self._schedule_auto_complete(task_id)
+            elif task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+                self._cancel_auto_complete(task_id)
 
             if task.iteration_count >= task.max_iterations and task.status not in [TaskStatus.COMPLETED, TaskStatus.AWAITING_CONFIRMATION]:
                 task.error = f"达到最大迭代次数 ({task.max_iterations})"
@@ -821,7 +846,7 @@ class ConductorAgent:
 2. data 中必须包含 content 字段，内容是给用户的回复
 3. 回复内容要自然、有用
 
-选择 call_agent 时：data 必须包含 agent_name（creator / scavenger / engineer）和 instruction。
+选择 call_agent 时：data 必须包含 agent_name（使用下方【当前可调度的子 Agent】列表中的名称）和 instruction。
 当子 Agent 返回结果后，你可以继续选择 reply 汇总结果，或继续其他步骤。
 
 只返回JSON，不要其他内容。"""
@@ -869,7 +894,7 @@ class ConductorAgent:
             sys_c = (
                 "你是任务执行专家，负责决定任务的下一个状态。"
                 "必须只返回严格 JSON：{\"state\":\"状态ID\",\"reasoning\":\"理由\",\"data\":{...}}。"
-                "可调度子 Agent 仅 creator/scavenger/engineer；judge 不通过 call_agent 调度。只返回JSON。"
+                "可调度子 Agent 以摘要为准（含动态创建的功能子 Agent）；judge 不通过 call_agent 调度。只返回JSON。"
             )
             try:
                 summary = self.registry.get_subagent_prompt_summary()
@@ -999,6 +1024,116 @@ class ConductorAgent:
             except Exception:
                 pass
             raise
+
+    # ========== 等待确认：按钮确认 / 超时自动结束 ==========
+
+    def _cancel_auto_complete(self, task_id: str) -> None:
+        timers = getattr(self, "_auto_complete_timers", None)
+        if timers is None:
+            self._auto_complete_timers = {}
+            timers = self._auto_complete_timers
+        timer = timers.pop(task_id, None)
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _schedule_auto_complete(self, task_id: str) -> None:
+        timeout = awaiting_confirmation_timeout()
+        self._cancel_auto_complete(task_id)
+        task = self._get_task(task_id)
+        if not task or task.status != TaskStatus.AWAITING_CONFIRMATION or timeout <= 0:
+            return
+        if not getattr(task, "awaiting_since", None):
+            task.awaiting_since = datetime.now()
+        elapsed = max(0.0, (datetime.now() - task.awaiting_since).total_seconds())
+        remaining = max(0.0, timeout - elapsed)
+        try:
+            loop = asyncio.get_running_loop()
+            timer = loop.create_task(self._auto_complete_after(task_id, remaining))
+            self._auto_complete_timers[task_id] = timer
+        except RuntimeError:
+            timer = threading.Timer(
+                remaining,
+                lambda: asyncio.run(self._auto_complete_after(task_id, 0)),
+            )
+            timer.daemon = True
+            timer.start()
+            self._auto_complete_timers[task_id] = timer
+
+    async def _auto_complete_after(self, task_id: str, delay: float) -> None:
+        try:
+            if delay and delay > 0:
+                await asyncio.sleep(delay)
+            task = self._get_task(task_id)
+            if not task or task.status != TaskStatus.AWAITING_CONFIRMATION:
+                return
+            log_with_timestamp(self.name, "INFO",
+                               f"⏱️ 任务 {task_id} 等待确认超时（{awaiting_confirmation_timeout():.0f}s），自动结束")
+            await self._complete_awaiting_task(task_id, reason="等待确认超时自动结束", by="timeout")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log_with_timestamp(self.name, "ERROR", f"等待确认超时自动结束失败: {e}", error=True)
+        finally:
+            try:
+                self._auto_complete_timers.pop(task_id, None)
+            except Exception:
+                pass
+
+    async def _complete_awaiting_task(self, task_id: str, reason: str = "用户确认结束", by: str = "user_button") -> Dict[str, Any]:
+        task = self._get_task(task_id)
+        if not task:
+            return {"status": "error", "error": f"任务 {task_id} 不存在", "task_id": task_id}
+        if task.status == TaskStatus.COMPLETED:
+            return {"status": "ok", "already_completed": True, "message": "任务已完成",
+                    "task_id": task_id, "result": task.final_result}
+        if task.status in (TaskStatus.CANCELLED, TaskStatus.FAILED):
+            return {"status": "warning", "message": f"任务状态为 {task.status.value}，无需确认结束",
+                    "task_id": task_id}
+        if task.status != TaskStatus.AWAITING_CONFIRMATION:
+            return {"status": "warning", "message": f"任务当前状态为 {task.status.value}，尚未等待确认",
+                    "task_id": task_id}
+        if getattr(task, "_completing", False):
+            return {"status": "warning", "message": "任务正在结束中，请稍候", "task_id": task_id}
+        task._completing = True
+        self._cancel_auto_complete(task_id)
+        try:
+            task.awaiting_since = None
+            if "complete" not in task.state_path:
+                task.state_path.append("complete")
+            if by == "timeout":
+                self._log_activity("complete", f"⏱️ 等待确认超时，自动结束任务 {task_id}",
+                                   {"task_id": task_id, "by": "timeout"})
+                self._emit_process("⏱️ 等待确认超时，系统自动结束任务", "⏱️")
+            else:
+                self._log_activity("complete", f"✅ 用户确认结束任务 {task_id}",
+                                   {"task_id": task_id, "by": by})
+                self._emit_process("✅ 用户确认结束任务", "✅")
+            try:
+                from shared.selfheal import recovery
+                recovery.save_task_checkpoint(self.name, task)
+            except Exception:
+                pass
+            result = await self._handle_complete(task, {"reasoning": reason, "by": by})
+            return {
+                "status": "ok",
+                "message": "任务已确认完成",
+                "task_id": task_id,
+                "result": task.final_result,
+                "by": by,
+                "complete_result": result,
+            }
+        except Exception as e:
+            log_with_timestamp(self.name, "ERROR", f"结束等待确认任务失败: {task_id} - {e}", error=True)
+            return {"status": "error", "error": str(e), "task_id": task_id}
+        finally:
+            task._completing = False
+
+    async def confirm_task(self, task_id: str, reason: str = "用户点击确认结束") -> Dict[str, Any]:
+        """供前端按钮/API 调用：用户手动确认结束等待确认的任务。"""
+        return await self._complete_awaiting_task(task_id, reason=reason, by="user_button")
 
     # ========== 真异步子任务通信 ==========
 
@@ -1395,6 +1530,35 @@ class ConductorAgent:
                 resumed += 1
             except Exception:
                 continue
+        try:
+            await_rows = recovery.list_awaiting_confirmation(self.name)
+        except Exception:
+            await_rows = []
+        for r in await_rows:
+            task_id = r["task_id"]
+            if task_id in self._tasks:
+                continue
+            try:
+                row = r["row"]
+                task = Task(task_id, row.get("user_id") or "default", row.get("instruction") or "")
+                task.status = TaskStatus.AWAITING_CONFIRMATION
+                task.final_result = row.get("final_result") or ""
+                task.isolated_memory = list(r.get("isolated_memory") or [])
+                task.state_path = list(r.get("state_path") or [])
+                task.iteration_count = int(row.get("iteration_count") or 0)
+                task.level = 2
+                task.awaiting_since = row.get("updated_at") or datetime.now()
+                with self._task_lock:
+                    self._tasks[task_id] = task
+                    uid = task.user_id
+                    if uid not in self._user_tasks:
+                        self._user_tasks[uid] = []
+                    if task_id not in self._user_tasks[uid]:
+                        self._user_tasks[uid].append(task_id)
+                self._schedule_auto_complete(task_id)
+                resumed += 1
+            except Exception:
+                continue
         return resumed
 
     async def _generate_task_summary(self, task: Task) -> Dict:
@@ -1511,6 +1675,7 @@ class ConductorAgent:
         if task.status in [TaskStatus.COMPLETED, TaskStatus.CANCELLED]:
             return False
         self._update_task_status(task_id, TaskStatus.CANCELLED)
+        self._cancel_auto_complete(task_id)
         log_with_timestamp(self.name, "INFO", f"⏹️ 任务已取消: {task_id}")
         self._emit_process(f"⏹️ 任务已取消: {reason}", "⏹️")
         return True

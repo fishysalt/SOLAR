@@ -777,6 +777,25 @@ class ScavengerAgent:
         memory_text = self._format_memory(task.isolated_memory)
         states_desc = self._build_states_description(task.level)  # 动态生成状态列表
         tools_summary = self.tools.get_tools_summary(self.name) if self.tools else "（当前没有可用工具）"
+        try:
+            from shared.evolution import wait_estimates
+            hints = []
+            for e in wait_estimates.list_async_estimates(self.name, limit=5):
+                hints.append(
+                    f"- {e.get('tool_name')}: {e.get('summary')}（建议 wait_time={e.get('recommended_wait_s')}）"
+                )
+            pending = getattr(task, "_pending_async_job", None)
+            if isinstance(pending, dict):
+                ft = wait_estimates.resolve_fetch_tool(self, pending) or str(pending.get("submit_tool") or "")
+                est = wait_estimates.get_tool_estimate(self.name, ft, limit=8) if ft else None
+                if est:
+                    hints.append(
+                        f"- 当前 pending 异步任务请用 {ft} 查询: {est.get('summary')}（建议 wait_time={est.get('recommended_wait_s')}）"
+                    )
+            if hints:
+                states_desc += "\n\n【异步工具等待估计（实时学习，wait_time 请参考）】\n" + "\n".join(hints[:6])
+        except Exception:
+            pass
 
         user_prompt = f"""{memory_text}
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from typing import Dict, List
 
-AGENTS = ("conductor", "creator", "scavenger", "engineer")
+AGENTS = ("conductor", "creator", "scavenger", "engineer", "analyst")
 
 # 类别默认关键词：用于任务开始时确定该从哪些类别检索经验（纯词面匹配）
 CATEGORY_KEYWORDS: Dict[str, List[str]] = {
@@ -24,6 +24,8 @@ CATEGORY_KEYWORDS: Dict[str, List[str]] = {
     "memory_ops": ["记忆", "回忆", "memory"],
     "error_fix": ["错误", "报错", "修复", "诊断", "bug", "error", "fix", "diagnose"],
     "tool_generate": ["生成工具", "工具生成", "新工具", "创建工具", "tool_generate", "generate tool"],
+    "data_analysis": ["分析", "统计", "表格", "数据", "计算", "图表", "csv", "excel", "data", "analysis", "chart", "table"],
+    "document_ops": ["文档", "整理", "报告", "pdf", "word", "markdown", "document", "report"],
     "rag_ops": ["经验", "知识库", "rag", "经验库"],
     "general": [],
 }
@@ -41,6 +43,7 @@ AGENT_CATEGORIES: Dict[str, List[str]] = {
     ],
     "scavenger": ["web_search", "web_scrape", "content_summary", "file_ops", "general"],
     "engineer": ["error_fix", "tool_generate", "rag_ops", "memory_ops", "file_ops", "general"],
+    "analyst": ["data_analysis", "document_ops", "content_summary", "web_search", "file_ops", "memory_ops", "general"],
 }
 
 # 工具→类别规则（按顺序匹配，命中即返回）
@@ -73,11 +76,18 @@ TOOL_RULES: Dict[str, List[tuple[str, str]]] = {
         (r"memory", "memory_ops"),
         (r"file|directory|read_text|write_text", "file_ops"),
     ],
+    "analyst": [
+        (r"search|baidu|web_search", "web_search"),
+        (r"calc|data|csv|excel|chart|analysis|table|stat", "data_analysis"),
+        (r"doc|pdf|word|markdown|report|summar", "document_ops"),
+        (r"memory", "memory_ops"),
+        (r"file|directory|read_text|write_text", "file_ops"),
+    ],
 }
 
 
 def default_categories(agent: str) -> List[str]:
-    return list(AGENT_CATEGORIES.get(agent, ["general"]))
+    return list(AGENT_CATEGORIES.get(agent, ["data_analysis", "document_ops", "content_summary", "file_ops", "memory_ops", "general"]))
 
 
 def default_keywords(category: str) -> List[str]:
@@ -87,7 +97,23 @@ def default_keywords(category: str) -> List[str]:
 def category_for_tool(agent: str, tool_name: str) -> str:
     """按工具录入时的静态规则确定类别；无规则则落入 general。"""
     name = str(tool_name or "").lower()
-    for pattern, category in TOOL_RULES.get(agent, []):
+    rules = TOOL_RULES.get(agent)
+    if rules is None:
+        rules = list(TOOL_RULES.get("analyst", [])) + list(TOOL_RULES.get("scavenger", []))
+    for pattern, category in rules:
         if re.search(pattern, name, re.I):
             return category
     return "general"
+
+
+def is_valid_agent(agent: str) -> bool:
+    """允许内置 Agent + agent_catalog 中注册的动态 Agent。"""
+    if not agent:
+        return False
+    if agent in AGENTS:
+        return True
+    try:
+        from shared.agent_catalog import is_registered_agent
+        return bool(is_registered_agent(agent))
+    except Exception:
+        return False

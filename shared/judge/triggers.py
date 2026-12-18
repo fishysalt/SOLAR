@@ -89,6 +89,23 @@ def register_conductor_task_done(task_id: str, mysql_config=None) -> Optional[in
     return store.register_conductor_task_done(task_id, mysql_config=mysql_config)
 
 
+def request_agent_review(agent_name: str, reason: str = "", mysql_config=None) -> Optional[int]:
+    """Engineer 创建/更新子 Agent 后立即入队一次 Judge 审查（trigger_type=agent_created）。"""
+    import time as _time
+    if not agent_name:
+        return None
+    payload = {
+        "agent_name": agent_name,
+        "reason": reason or "子 Agent 新建/变更后审查",
+        "requested_at": __import__("datetime").datetime.now().isoformat(),
+    }
+    return store.enqueue_trigger(
+        "agent_created", agent_name, payload,
+        trigger_key=f"agent_created:{agent_name}:{int(_time.time())}",
+        mysql_config=mysql_config,
+    )
+
+
 def finish_agent_eval_health(trigger: Dict[str, Any], eval_no: int, mysql_config=None) -> None:
     if trigger.get("trigger_type") != "agent_unhealthy":
         return

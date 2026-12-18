@@ -11,9 +11,11 @@ conductor/config.yaml
 creator/config.yaml
 scavenger/config.yaml
 engineer/config.yaml
+analyst/config.yaml
 creator/tools/mcp/config.json
 scavenger/tools/mcp/config.json
 engineer/tools/mcp/config.json
+*/tools/mcp/config.json
 # ========== 运行时数据（不提交）==========
 shared/temp/
 */data/input/
@@ -68,6 +70,7 @@ pip-delete-this-directory.txt
 *.pid
 *.seed
 *.pid.lock
+.runtime_pid
 .DS_Store
 Thumbs.db
 desktop.ini

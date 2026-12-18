@@ -136,6 +136,38 @@ def list_resumable(
         conn.close()
 
 
+def list_awaiting_confirmation(
+    agent_name: str,
+    mysql_config: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """读取处于等待用户确认状态的任务检查点（用于启动后恢复倒计时/自动结束）。"""
+    ensure_selfheal_tables(mysql_config)
+    conn = _connect(_cfg(mysql_config))
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT * FROM selfheal_checkpoints WHERE agent_name=%s AND status='awaiting_confirmation' "
+            "ORDER BY updated_at ASC",
+            (agent_name,),
+        )
+        rows = cur.fetchall()
+        cur.close()
+        out = []
+        for r in rows:
+            out.append({
+                "agent_name": r["agent_name"],
+                "task_id": r["task_id"],
+                "status": r["status"],
+                "isolated_memory": _loads(r.get("isolated_memory_json"), []),
+                "state_path": _loads(r.get("state_path_json"), []),
+                "extra": _loads(r.get("extra_json"), {}),
+                "row": r,
+            })
+        return out
+    finally:
+        conn.close()
+
+
 def has_active_tasks(
     exclude: Optional[List[Tuple[str, str]]] = None,
     include_conductor: bool = False,
@@ -144,7 +176,11 @@ def has_active_tasks(
     """检查是否还有正在进行的任务（除当前 Engineer 修复任务本身）。"""
     ensure_selfheal_tables(mysql_config)
     exclude = set(exclude or [])
-    agents = ["creator", "scavenger", "engineer"]
+    try:
+        from shared.agent_catalog import functional_agent_names
+        agents = list(functional_agent_names()) + ["engineer"]
+    except Exception:
+        agents = ["creator", "scavenger", "analyst", "engineer"]
     if include_conductor:
         agents.append("conductor")
     ph = ",".join(["%s"] * len(agents))

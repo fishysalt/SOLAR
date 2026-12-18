@@ -275,7 +275,7 @@ def _handle_task_transitions(old_cache: Dict[str, str]) -> bool:
             # 首次加载基线，不为历史任务刷屏
             continue
         if status == "awaiting_confirmation":
-            append_message({"role": "assistant", "content": f"💬 任务等待确认：{str(t.get('final_result') or '')[:500]}\n（在任务详情输入 '确认' 结束任务，或输入修改要求继续）",
+            append_message({"role": "assistant", "content": f"💬 任务等待确认：{str(t.get('final_result') or '')[:500]}\n（可在任务详情点击「确认结束任务」，无操作将自动结束，或输入修改要求继续）",
                             "media_text": str(t.get('final_result') or '')})
         elif status == "completed":
             append_message({"role": "assistant", "content": f"✅ 任务已完成：{str(t.get('final_result') or '')[:500]}",
@@ -544,6 +544,16 @@ def _render_detail_content(task_id: str, task_data: Dict[str, Any]) -> None:
                 ui.separator().classes("mt-4")
                 status_label_txt = "等待确认" if status == "awaiting_confirmation" else "执行中"
                 ui.label(f"📝 回复当前任务 ({status_label_txt})").classes("font-bold text-sm text-gray-600")
+                if status == "awaiting_confirmation":
+                    with ui.row().classes("w-full items-center gap-3 mt-1"):
+                        ui.button(
+                            "✅ 确认结束任务",
+                            on_click=lambda tid=task_id: schedule(_confirm_task_async(tid)),
+                            color="positive",
+                        )
+                        timeout_s = int(task_data.get("awaiting_timeout_s") or 0)
+                        if timeout_s > 0:
+                            ui.label(f"⏱️ 无操作 {timeout_s} 秒后自动结束").classes("text-xs text-gray-500")
                 with ui.row().classes("w-full items-end gap-2 mt-1"):
                     reply_input = ui.input(placeholder="输入指令... (回复'确认'结束任务，或输入修改要求)", value="").classes("flex-1")
                     reply_btn = ui.button("发送", color="primary")
@@ -577,12 +587,32 @@ def _render_detail_content(task_id: str, task_data: Dict[str, Any]) -> None:
                     reply_input.on("keydown.enter", do_reply)
                     reply_btn.on_click(do_reply)
                 if status == "awaiting_confirmation":
-                    ui.label("💡 输入 '确认' 结束任务，或输入修改要求继续").classes("text-xs text-gray-400 mt-1")
+                    ui.label("💡 点击上方按钮结束，或输入 '确认' / 输入修改要求继续").classes("text-xs text-gray-400 mt-1")
                 else:
                     ui.label("💡 输入修改要求，任务将继续处理").classes("text-xs text-gray-400 mt-1")
     except Exception:
         pass
 
+
+async def _confirm_task_async(task_id: str) -> None:
+    try:
+        resp = await api_post(f"/api/task/{task_id}/confirm", {}, timeout=15.0)
+        if resp.get("_error"):
+            ui.notify(f"确认结束失败: {resp['_error']}", type="negative")
+        elif resp.get("status") == "ok":
+            ui.notify("✅ 任务已确认结束", type="positive")
+        else:
+            ui.notify(str(resp.get("message") or resp.get("error") or "确认结束返回未知状态"), type="warning")
+    except Exception as e:
+        try:
+            ui.notify(f"确认结束异常: {e}", type="negative")
+        except Exception:
+            pass
+    try:
+        await refresh_tasks_once()
+        await load_task_detail(task_id)
+    except Exception:
+        pass
 
 # ========== 记忆页 ==========
 
@@ -909,7 +939,7 @@ def _render_system(data: Dict[str, Any]) -> None:
                 scores = overview.get("scores") or {}
                 metric_rows = overview.get("metrics") or {}
                 with ui.row().classes("w-full gap-3 flex-wrap"):
-                    for agent in ("conductor", "creator", "scavenger", "engineer"):
+                    for agent in sorted(set(scores.keys()) | set(metric_rows.keys())):
                         s = scores.get(agent) or {}
                         m = metric_rows.get(agent) or {}
                         if not s and not m:

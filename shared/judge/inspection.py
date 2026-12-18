@@ -242,7 +242,7 @@ def collect_eval_context(trigger: Dict[str, Any], mysql_config=None) -> Dict[str
         "score_overview": overview.get("scores", {}),
         "efficiency_overview": overview.get("metrics", {}),
     }
-    if trig_type == "agent_unhealthy":
+    if trig_type in ("agent_unhealthy", "agent_created"):
         context["window"] = {
             "agent": target, "scores": _window_scores(agent_name=target, limit=10, mysql_config=mysql_config),
             "trigger_scores": payload.get("window_scores", []), "average_score": payload.get("average_score"),
@@ -250,6 +250,16 @@ def collect_eval_context(trigger: Dict[str, Any], mysql_config=None) -> Dict[str
         }
         context["engineer_errors"] = _agent_errors(agent_name=target, limit=12, mysql_config=mysql_config)
         context["metrics_full"] = metrics_summary(agent_name=target, limit=30, mysql_config=mysql_config)
+        if trig_type == "agent_created":
+            try:
+                from shared.agent_catalog import get_agent_spec
+                context["created_agent"] = {
+                    "spec": get_agent_spec(target, mysql_config=mysql_config),
+                    "reason": payload.get("reason", ""),
+                    "review_focus": "新创建的功能子 Agent：请检查其状态机描述、工具/MCP 配置、RAG 记忆与职责边界，必要时给出最小可验证优化（state_meta_patch/tool_meta_patch/rag_maintenance 等）。",
+                }
+            except Exception:
+                context["created_agent"] = {"agent_name": target, "reason": payload.get("reason", "")}
     else:
         window_ids = list(payload.get("window_task_ids") or [])
         context["window"] = {
@@ -344,7 +354,7 @@ def _inspect_states(mysql_config=None) -> Dict[str, Any]:
 
 
 def _inspect_architecture() -> Dict[str, Any]:
-    roots = ["conductor", "creator", "scavenger", "engineer", "evolution", "shared", "judge"]
+    roots = ["conductor", "creator", "scavenger", "engineer", "analyst", "evolution", "shared", "judge"]
     summary = {}
     large = []
     for top in roots:
@@ -372,7 +382,12 @@ def _inspect_architecture() -> Dict[str, Any]:
 def _inspect_memory(limit: int = 6, mysql_config=None) -> Dict[str, Any]:
     from shared.experience import ensure_agent_experience_schema
     out = {}
-    for agent in ("conductor", "creator", "scavenger", "engineer"):
+    try:
+        from shared.agent_catalog import agent_names as _catalog_agent_names
+        mem_agents = _catalog_agent_names(include_judge=False, mysql_config=mysql_config)
+    except Exception:
+        mem_agents = ["conductor", "creator", "scavenger", "engineer", "analyst"]
+    for agent in mem_agents:
         try:
             ensure_agent_experience_schema(agent, mysql_config)
         except Exception:

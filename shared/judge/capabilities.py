@@ -93,7 +93,12 @@ def compress_rag(
     eval_no: int,
     mysql_config=None,
 ) -> Dict[str, Any]:
-    if agent not in ("conductor", "creator", "scavenger", "engineer"):
+    try:
+        from shared.experience.taxonomy import is_valid_agent
+        valid_agent = is_valid_agent(str(agent or ""))
+    except Exception:
+        valid_agent = agent in ("conductor", "creator", "scavenger", "engineer", "analyst")
+    if not valid_agent:
         return {"ok": False, "error": f"非法 Agent: {agent}"}
     if not isinstance(entries, list) or not entries:
         return {"ok": False, "error": "entries 为空"}

@@ -243,6 +243,12 @@ class FrontendWaitFeaturesTest(unittest.TestCase):
         self.assertEqual(sleeps, [120.0])
         self.assertTrue(task.isolated_memory)
         self.assertIn("modelstudio_wan_video_fetch_result", task.isolated_memory[-1]["content"])
+        # 即使 LLM 乱填 wait_time=10，也不能低于系统估计 120s
+        task2 = SimpleNamespace(task_id="task_w", isolated_memory=[])
+        sleeps.clear()
+        with patch("shared.states.handlers.wait.asyncio.sleep", side_effect=fake_sleep):
+            asyncio.run(handle_wait(agent, task2, {"tool_name": "modelstudio_wan_video_fetch_result", "wait_time": 10}))
+        self.assertEqual(sleeps, [120.0])
 
     def test_wait_handler_auto_fetches_pending_wan26_video(self):
         from shared.states.handlers.wait import handle_wait

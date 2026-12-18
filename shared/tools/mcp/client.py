@@ -53,7 +53,7 @@ class MCPClient:
     def start(self):
         """启动 MCP Server 进程"""
         if self._running:
-            return
+            return True
 
         merged_env = {**os.environ, **(self.env or {})}
 
@@ -83,10 +83,13 @@ class MCPClient:
                 self._initialized = True
                 self._send_notification("notifications/initialized", {})
                 print(f"   ✅ MCP Server 已初始化: {self.server_name}")
+                return True
+            return False
 
         except Exception as e:
             print(f"   ❌ MCP Server 启动失败: {self.server_name} - {e}")
             self.stop()
+            return False
 
     def discover_tools(self):
         """发现工具列表"""

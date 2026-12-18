@@ -4,7 +4,7 @@ import pymysql
 import yaml
 from pathlib import Path
 
-AGENTS = ["conductor", "creator", "scavenger", "engineer"]
+AGENTS = ["conductor", "creator", "scavenger", "analyst", "engineer"]
 
 
 def get_mysql_config():

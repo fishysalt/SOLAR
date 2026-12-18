@@ -248,8 +248,13 @@ async def finalize_subagent_result(
         pass
     # 正式子任务（非内部重试/修复）结束：异步评分
     try:
+        try:
+            from shared.agent_catalog import functional_agent_names
+            functional_names = set(functional_agent_names())
+        except Exception:
+            functional_names = {"creator", "scavenger", "analyst"}
         if (
-            getattr(agent, "name", "") in ("creator", "scavenger")
+            getattr(agent, "name", "") in functional_names
             and not skip_heal
             and not getattr(task, "skip_heal", False)
             and not getattr(task, "heal_context", None)

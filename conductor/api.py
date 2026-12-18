@@ -121,6 +121,11 @@ async def reply_to_task(task_id: str, request: ReplyRequest):
     """用户对等待确认的任务进行回复（例如“确认”以结束任务）"""
     return {"status": "ok", "message": conductor.reply_to_task(task_id, request.message)}
 
+@app.post("/api/task/{task_id}/confirm")
+async def confirm_task(task_id: str):
+    """用户点击按钮确认结束等待确认的任务。"""
+    return await conductor.confirm_task(task_id)
+
 
 @app.post("/api/tools/reload")
 async def reload_tools():
@@ -334,13 +339,25 @@ async def _probe_agent(name: str, url: str, timeout: float = 0.8) -> Dict[str, A
 
 @app.get("/api/agents/status")
 async def agents_status():
-    defaults = {
-        "creator": (os.getenv("CREATOR_API_URL") or "http://localhost:7861").rstrip("/"),
-        "scavenger": (os.getenv("SCAVENGER_API_URL") or "http://localhost:7862").rstrip("/"),
-        "engineer": (os.getenv("ENGINEER_API_URL") or "http://localhost:7863").rstrip("/"),
-        "judge": (os.getenv("JUDGE_API_URL") or "http://localhost:7865").rstrip("/"),
-    }
-    results = await asyncio.gather(*[_probe_agent(n, u) for n, u in defaults.items()])
+    targets = {}
+    try:
+        from shared.agent_catalog import list_agents
+        for a in list_agents():
+            name = a.get("name")
+            if not name or name == "conductor":
+                continue
+            url = os.getenv(f"{name.upper()}_API_URL") or (f"http://localhost:{a['api_port']}" if a.get("api_port") else "")
+            if url:
+                targets[name] = url.rstrip("/")
+    except Exception:
+        targets = {
+            "creator": (os.getenv("CREATOR_API_URL") or "http://localhost:7861").rstrip("/"),
+            "scavenger": (os.getenv("SCAVENGER_API_URL") or "http://localhost:7862").rstrip("/"),
+            "analyst": (os.getenv("ANALYST_API_URL") or "http://localhost:7864").rstrip("/"),
+            "engineer": (os.getenv("ENGINEER_API_URL") or "http://localhost:7863").rstrip("/"),
+            "judge": (os.getenv("JUDGE_API_URL") or "http://localhost:7865").rstrip("/"),
+        }
+    results = await asyncio.gather(*[_probe_agent(n, u) for n, u in targets.items()])
     return {"agents": {r["name"]: r for r in results}}
 
 

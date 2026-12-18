@@ -24,7 +24,27 @@ from shared.config import ROOT, get_mysql_config
 
 
 GENERATED_DIR = ROOT / "shared" / "tools" / "generated"
-AGENT_API_PORTS = {"conductor": 7860, "creator": 7861, "scavenger": 7862, "engineer": 7863}
+AGENT_API_PORTS = {"conductor": 7860, "creator": 7861, "scavenger": 7862, "engineer": 7863, "analyst": 7864}
+
+
+def _agent_api_url(agent: str) -> str:
+    try:
+        from shared.agent_catalog import resolve_agent_api_url
+        url = resolve_agent_api_url(agent)
+        if url:
+            return url
+    except Exception:
+        pass
+    port = AGENT_API_PORTS.get(agent)
+    return f"http://localhost:{port}" if port else ""
+
+
+def _functional_agent_names():
+    try:
+        from shared.agent_catalog import functional_agent_names
+        return set(functional_agent_names())
+    except Exception:
+        return {"creator", "scavenger", "analyst"}
 
 
 def sanitize_tool_name(name: str) -> str:
@@ -151,12 +171,12 @@ def notify_agents_reload(target_agents: List[str], timeout: float = 3.0) -> Dict
 
     results = {}
     for agent in target_agents:
-        port = AGENT_API_PORTS.get(agent)
-        if not port:
+        base_url = _agent_api_url(agent)
+        if not base_url:
             continue
         try:
             req = urllib.request.Request(
-                f"http://localhost:{port}/api/tools/reload",
+                f"{base_url.rstrip('/')}/api/tools/reload",
                 data=b"{}",
                 headers={"Content-Type": "application/json"},
                 method="POST",
@@ -185,7 +205,8 @@ def generate_local_tool(
         return json.dumps({"status": "error", "error": "代码必须定义 def run(**kwargs) -> str"}, ensure_ascii=False)
     if not isinstance(parameters, dict):
         parameters = {"type": "object", "properties": {}, "required": []}
-    target_agents = [a for a in (target_agents or []) if a in AGENT_API_PORTS and a != "engineer"]
+    allowed_targets = _functional_agent_names()
+    target_agents = [a for a in (target_agents or []) if a in allowed_targets]
     if not target_agents:
         return json.dumps({"status": "error", "error": "target_agents 为空或非法"}, ensure_ascii=False)
     test_args = test_args or {}

@@ -5,6 +5,14 @@ from conductor.agent import get_conductor
 from conductor.http_client import get_http_client
 
 
+def _subagent_specs():
+    try:
+        from shared.agent_catalog import list_agents
+        return [a for a in list_agents() if a.get("kind") in ("functional", "support")]
+    except Exception:
+        return []
+
+
 def _run_async(coro):
     """安全运行异步函数"""
     try:
@@ -50,7 +58,8 @@ def get_agent_status(agent_name: str = None) -> str:
     
     async def check_all():
         results = {}
-        for agent in conductor.sub_agents:
+        specs = _subagent_specs() or [{"name": a.get("name"), "capabilities": a.get("capabilities", [])} for a in conductor.sub_agents]
+        for agent in specs:
             name = agent["name"]
             status, detail = await check_status(name)
             results[name] = {"status": status, "detail": detail, "config": agent}
@@ -58,7 +67,8 @@ def get_agent_status(agent_name: str = None) -> str:
     
     if agent_name:
         # 检查单个 Agent
-        if agent_name not in [a["name"] for a in conductor.sub_agents]:
+        specs = _subagent_specs() or [{"name": a.get("name")} for a in conductor.sub_agents]
+        if agent_name not in [a["name"] for a in specs]:
             return f"❌ 未知 Agent: {agent_name}"
         
         status, detail = _run_async(check_status(agent_name))
@@ -108,7 +118,8 @@ def list_available_agents() -> str:
     lines.append("| Agent | 描述 | 能力 | 状态 |")
     lines.append("|-------|------|------|------|")
     
-    for agent in conductor.sub_agents:
+    specs = _subagent_specs() or [{"name": a.get("name"), "description": a.get("description", ""), "capabilities": a.get("capabilities", []), "enabled": a.get("enabled", True)} for a in conductor.sub_agents]
+    for agent in specs:
         name = agent["name"]
         desc = agent.get("description", "-")[:30]
         caps = ', '.join(agent.get("capabilities", []))[:30]
@@ -142,7 +153,8 @@ def get_agent_capabilities(agent_name: str = None) -> str:
             return f"无法获取 {agent_name} 的能力（Agent 未启动或未响应）"
     else:
         lines = ["## 各 Agent 能力详情\n"]
-        for agent in conductor.sub_agents:
+        specs = _subagent_specs() or [{"name": a.get("name")} for a in conductor.sub_agents]
+        for agent in specs:
             name = agent["name"]
             caps = _run_async(get_capabilities(name))
             if caps:

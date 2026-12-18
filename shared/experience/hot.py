@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from . import store
-from .taxonomy import AGENTS
+from shared.agent_catalog import agent_names
 
 
 def _tool_names(events_json: Any) -> List[str]:
@@ -32,7 +32,8 @@ def get_hot_experiences(
 ) -> List[Dict[str, Any]]:
     """按战绩帮助率 + 时效 + 吸收权重（不含查询相关性）计算价值分并排序。"""
     limit = max(1, min(50, int(limit or 12)))
-    chosen = [a for a in (agents or list(AGENTS)) if a in AGENTS]
+    known = agent_names(include_judge=False, mysql_config=mysql_config)
+    chosen = [a for a in (agents or known) if a in known]
     out: List[Dict[str, Any]] = []
     for agent in chosen:
         try:

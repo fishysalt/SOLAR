@@ -409,7 +409,12 @@ async def handle_heal_capability(agent, task, data: Dict[str, Any]) -> Optional[
         pass
 
     # 外部 MCP 能力获取：通过 MCP Broker 从百炼/腾讯云按需获取并注册只读 MCP
-    if plan is None and source in ("creator", "scavenger"):
+    try:
+        from shared.agent_catalog import functional_agent_names
+        _functional_sources = set(functional_agent_names())
+    except Exception:
+        _functional_sources = {"creator", "scavenger", "analyst"}
+    if plan is None and source in _functional_sources:
         try:
             from shared.tools.mcp.broker import broker_disabled, get_broker
             if not broker_disabled():

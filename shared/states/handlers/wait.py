@@ -79,27 +79,45 @@ async def handle_wait(agent, task, data: Dict) -> Optional[Dict[str, Any]]:
     """处理 wait 状态 - 等待长时间工具完成"""
     tool_name = data.get("tool_name", "未知工具")
     wait_time = data.get("wait_time")
-    if wait_time is None:
-        # 异步任务（Wan26 视频或其他 submit→fetch 工具）：优先使用历史总耗时估计；
-        # 普通长工具则使用工具注册表基于 EMA 的 estimated_wait_time。
+    # 计算等待下限：
+    # - 异步任务优先使用 submit→fetch 历史总耗时估计（无样本默认 60s）；
+    # - 普通长工具使用工具注册表 EMA 的 estimated_wait_time；
+    # LLM 仍可传入更长的 wait_time，但不能把等待压到低于系统估计（避免每次只等 10s 空轮询）。
+    wait_floor = 40.0
+    try:
+        from shared.evolution import wait_estimates
+        agent_name = getattr(agent, "name", "creator")
+        pending = getattr(task, "_pending_async_job", None)
+        est = None
+        if isinstance(pending, dict):
+            fetch_tool = wait_estimates.resolve_fetch_tool(agent, pending) or str(tool_name)
+            est = wait_estimates.get_tool_estimate(agent_name, fetch_tool, limit=8)
+        elif wait_estimates.is_status_query_tool(str(tool_name)) or wait_estimates.is_wan_video_tool(str(tool_name)):
+            est = wait_estimates.get_tool_estimate(agent_name, str(tool_name), limit=8)
+        if est and est.get("recommended_wait_s"):
+            wait_floor = float(est["recommended_wait_s"])
+        else:
+            try:
+                tool_wait = float(agent.tools.get_wait_time(tool_name)) if getattr(agent, "tools", None) else 0.0
+            except Exception:
+                tool_wait = 0.0
+            if tool_wait > 0:
+                wait_floor = tool_wait
+    except Exception:
         try:
-            from shared.evolution import wait_estimates
-            agent_name = getattr(agent, "name", "creator")
-            pending = getattr(task, "_pending_async_job", None)
-            est = None
-            if isinstance(pending, dict):
-                fetch_tool = wait_estimates.resolve_fetch_tool(agent, pending) or str(tool_name)
-                est = wait_estimates.get_tool_estimate(agent_name, fetch_tool, limit=8)
-            elif wait_estimates.is_status_query_tool(str(tool_name)) or wait_estimates.is_wan_video_tool(str(tool_name)):
-                est = wait_estimates.get_tool_estimate(agent_name, str(tool_name), limit=8)
-            if est and est.get("recommended_wait_s"):
-                wait_time = float(est["recommended_wait_s"])
+            tool_wait = float(agent.tools.get_wait_time(tool_name)) if getattr(agent, "tools", None) else 0.0
         except Exception:
-            wait_time = None
+            tool_wait = 0.0
+        wait_floor = tool_wait if tool_wait > 0 else 40.0
     if wait_time is None:
-        wait_time = agent.tools.get_wait_time(tool_name) if getattr(agent, "tools", None) else 0.0
-        if wait_time <= 0:
-            wait_time = 40
+        wait_time = wait_floor
+    else:
+        try:
+            wait_time = float(wait_time)
+        except Exception:
+            wait_time = wait_floor
+        if wait_floor > 0:
+            wait_time = max(wait_time, wait_floor)
     try:
         wait_time = float(wait_time)
     except Exception:

@@ -81,6 +81,7 @@ async def handle_assess(agent, task, data: Dict[str, Any]) -> Optional[Dict[str,
         "guard_proposals": ctx.get("guard_proposals") or [],
         "state_stats": ctx.get("state_stats") or [],
         "repair_stats": ctx.get("repair_stats") or [],
+        "created_agent": ctx.get("created_agent"),
     }
     proposals = ctx.get("guard_proposals") or []
     guard_note = ""
@@ -100,10 +101,12 @@ async def handle_assess(agent, task, data: Dict[str, Any]) -> Optional[Dict[str,
     ) + guard_note
     user = json.dumps(compact, ensure_ascii=False, default=str)[:18000]
     result = await _llm_json(agent, system, user)
+    trig_type = (ctx.get("trigger") or {}).get("type")
+    default_targets = ["states", "tools", "mcp", "memory"] if trig_type == "agent_created" else ["scores", "efficiency", "engineer_errors"]
     targets = result.get("inspected_targets")
     if not isinstance(targets, list):
-        targets = ["scores", "efficiency", "engineer_errors"]
-    targets = [t for t in targets if t in VALID_TARGETS][:4] or ["scores", "efficiency", "engineer_errors"]
+        targets = default_targets
+    targets = [t for t in targets if t in VALID_TARGETS][:4] or default_targets
     assessment = {
         "assessment": str(result.get("assessment") or "基于当前指标进行常规检查"),
         "findings": result.get("findings") if isinstance(result.get("findings"), list) else [],
@@ -144,6 +147,7 @@ async def handle_decide(agent, task, data: Dict[str, Any]) -> Optional[Dict[str,
         "guard_proposals": ctx.get("guard_proposals") or [],
         "state_stats": ctx.get("state_stats") or [],
         "repair_stats": ctx.get("repair_stats") or [],
+        "created_agent": ctx.get("created_agent"),
     }
     proposals = ctx.get("guard_proposals") or []
     guard_note = ""
