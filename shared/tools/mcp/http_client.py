@@ -181,6 +181,22 @@ class HTTPMCPClient:
 
         from .trace_context import build_mcp_meta
 
+        # Langfuse 上报已停用：直接发送 MCP tools/call，不创建任何 span
+        payload = {"name": tool_name, "arguments": converted_args}
+        meta = build_mcp_meta()
+        if meta:
+            payload["_meta"] = meta
+        result = self._send_request("tools/call", payload)
+        if result and "content" in result:
+            content_parts = []
+            for content in result["content"]:
+                if content.get("type") == "text":
+                    content_parts.append(content.get("text", ""))
+                elif content.get("type") == "image":
+                    content_parts.append(f"[图片: {content.get('data', '')[:50]}...]")
+            return "\n".join(content_parts) if content_parts else "工具执行完成"
+        return "工具执行失败：无响应"
+
         # ---------- mcp-prepare: 序列化 payload ----------
         try:
             from langfuse import get_client

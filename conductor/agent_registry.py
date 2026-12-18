@@ -29,24 +29,24 @@ class AgentRegistry:
                 "display_name": "✨ Creator",
                 "api_port": 7861,
                 "ui_port": 7961,
-                "capabilities": ["video_generation", "model_generation", "web_search"],
-                "description": "视频生成、3D建模、网页搜索"
+                "capabilities": ["image_generation", "image_edit", "video_generation", "model_generation", "web_search"],
+                "description": "图片生成与编辑、视频生成、3D建模、网页搜索"
             },
             "scavenger": {
                 "name": "scavenger",
                 "display_name": "🔍 Scavenger",
                 "api_port": 7862,
                 "ui_port": 7962,
-                "capabilities": ["web_scraping", "data_extraction"],
-                "description": "网络爬虫、数据提取"
+                "capabilities": ["web_search", "web_scraping", "novel_search", "data_extraction"],
+                "description": "实时网页搜索、小说/书籍检索、网络爬虫与信息收集"
             },
             "engineer": {
                 "name": "engineer",
                 "display_name": "🔧 Engineer",
                 "api_port": 7863,
                 "ui_port": 7963,
-                "capabilities": ["error_diagnosis", "tool_generation", "code_repair"],
-                "description": "错误诊断、工具生成、代码修复"
+                "capabilities": ["error_diagnosis", "self_healing", "tool_generation", "mcp_broker", "code_repair"],
+                "description": "错误诊断与自愈、MCP/工具能力获取、工具生成、代码与配置修复"
             },
         }
         
@@ -69,6 +69,15 @@ class AgentRegistry:
     def get_all_agents(self) -> List[Dict]:
         """获取所有 Agent 配置"""
         return list(self._config.values())
+
+    def get_subagent_prompt_summary(self) -> str:
+        """供 Conductor 提示词动态注入的当前可调度子 Agent 信息。"""
+        lines = []
+        for name in ("creator", "scavenger", "engineer"):
+            cfg = self._config.get(name) or {}
+            lines.append(f"- {name}（{cfg.get('display_name', name)}）：{cfg.get('description', '')}")
+        lines.append("- judge（Judge）：后台评估者，负责评分、巡检与自动优化；由系统后台触发，不通过 call_agent 调度")
+        return "\n".join(lines)
     
     def get_api_url(self, agent_name: str) -> Optional[str]:
         """获取 Agent 的 API URL"""

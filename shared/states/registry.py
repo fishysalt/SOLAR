@@ -148,6 +148,37 @@ class StateRegistry:
             state_ids = self._agent_states.get(agent_name, [])
             return [self._states[sid] for sid in state_ids if sid in self._states and self._states[sid].permission_level <= level]
 
+    def refresh_agent_states(self, agent_name: str) -> int:
+        """刷新指定 Agent 状态描述（使 Judge 对 agent_states.description 的优化无需重启即可生效）。"""
+        try:
+            conn = self._get_mysql_connection()
+            cursor = conn.cursor(pymysql.cursors.DictCursor)
+            cursor.execute(
+                "SELECT state_id, description, is_available, extra_metadata FROM agent_states WHERE agent_name=%s",
+                (agent_name,),
+            )
+            rows = cursor.fetchall()
+            cursor.close()
+            conn.close()
+        except Exception:
+            return 0
+        updated = 0
+        with self._lock:
+            for row in rows:
+                sid = row.get("state_id")
+                st = self._states.get(sid)
+                if st is None or self._state_agent.get(sid) != agent_name:
+                    continue
+                try:
+                    new_desc = str(row.get("description") or st.description)
+                    if new_desc != st.description:
+                        st.description = new_desc
+                        updated += 1
+                    st.is_available = bool(row.get("is_available", True))
+                except Exception:
+                    continue
+        return updated
+
     def update_state_execution(self, state_id: str, agent_name: str = None) -> bool:
         """增加状态的执行次数（内存中+1），并异步更新数据库"""
         with self._lock:

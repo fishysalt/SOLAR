@@ -5,11 +5,13 @@ import asyncio
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 import os
+import mimetypes
 
 from conductor.agent import get_conductor
 
@@ -268,6 +270,39 @@ async def get_rag_documents():
         return {"documents": out}
     except Exception as e:
         return {"documents": [], "error": str(e)}
+
+@app.get("/api/memory/rag-hot")
+async def get_rag_hot(limit: int = 12):
+    """跨 Agent 的热门 RAG 经验条目及统一价值分数。"""
+    try:
+        from shared.config import get_mysql_config
+        from shared.experience.hot import get_hot_experiences
+        cfg = get_mysql_config()
+        entries = await asyncio.to_thread(get_hot_experiences, limit, None, cfg)
+        return {"entries": entries, "limit": limit}
+    except Exception as e:
+        return {"entries": [], "error": str(e)}
+
+_MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp4", ".webm", ".mov", ".m4v"}
+_MEDIA_ROOTS = [
+    Path(__file__).resolve().parent.parent / "creator" / "data",
+    Path(__file__).resolve().parent.parent / "scavenger" / "data",
+    Path(__file__).resolve().parent.parent / "engineer" / "data",
+    Path(__file__).resolve().parent.parent / "conductor" / "data",
+]
+
+def _safe_media_path(raw_path: str) -> Optional[Path]:
+    from shared.media_api import safe_media_path
+    return safe_media_path(raw_path)
+
+@app.get("/api/media")
+async def get_media(path: str = Query(...)):
+    """安全预览工作区 output/input 目录内的图片/视频文件（限制在允许目录）。"""
+    resolved = _safe_media_path(path)
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="媒体文件不存在或不在允许目录")
+    media_type = mimetypes.guess_type(str(resolved))[0] or "application/octet-stream"
+    return FileResponse(str(resolved), media_type=media_type, filename=resolved.name)
 
 
 @app.post("/api/memory/rag-documents/delete")

@@ -66,6 +66,8 @@ _repair_tasks = set()
 # ========== 创建 FastAPI 应用 ==========
 
 app = FastAPI(title="Engineer Agent API", version="2.0.0")
+from shared.media_api import register_media_route
+register_media_route(app)
 
 app.add_middleware(
     CORSMiddleware,

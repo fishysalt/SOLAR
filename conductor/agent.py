@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List
 from datetime import datetime
 from enum import Enum
-from langfuse.openai import openai
+# Langfuse/Litefuse 上报已停用（保留本地配置，不再使用 langfuse.openai 自动上报）
+from openai import OpenAI
 from .safety import safe_process, SAFETY_REJECT_MESSAGE, set_llm_func_for_safety
 from .core.file_transfer import get_file_transfer
 from .memory.agent_memory import AgentMemory
@@ -103,7 +104,7 @@ class ConductorAgent:
         if not self.llm_config.validate():
             log_with_timestamp(self.name, "WARNING", "LLM API Key 未配置")
 
-        self.client = openai.OpenAI(**self.llm_config.get_openai_kwargs())
+        self.client = OpenAI(**self.llm_config.get_openai_kwargs())
         self.model = self.llm_config.model
         self.temperature = self.llm_config.temperature
         set_llm_func_for_safety(self._call_llm_sync)
@@ -825,6 +826,13 @@ class ConductorAgent:
 6. 任务已经成功完成时优先 reply 给出结果
 
 只返回JSON。"""
+
+        try:
+            sub_agents_summary = self.registry.get_subagent_prompt_summary()
+            if sub_agents_summary:
+                system_prompt += "\n\n【当前可调度的子 Agent】\n" + sub_agents_summary
+        except Exception:
+            pass
 
         try:
             from shared.evolution import guards

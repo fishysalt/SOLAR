@@ -197,8 +197,25 @@ class MCPClient:
                 break
 
     def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
-        """调用工具（带 Langfuse 子 span 分解）"""
+        """调用工具（Langfuse 上报已停用，不再创建任何 span）"""
         from .trace_context import build_mcp_meta
+
+        payload = {
+            "name": tool_name,
+            "arguments": arguments
+        }
+        meta = build_mcp_meta()
+        if meta:
+            payload["_meta"] = meta
+        result = self._send_request("tools/call", payload)
+        if result and "content" in result:
+            content_parts = []
+            for content in result["content"]:
+                if content.get("type") == "text":
+                    content_parts.append(content.get("text", ""))
+            output = "\n".join(content_parts) if content_parts else "tool executed (no text output)"
+            return output
+        return "tool execution failed: no response"
 
         # ---------- mcp-prepare: 序列化 payload ----------
         try:

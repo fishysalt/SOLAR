@@ -7,6 +7,8 @@ capabilities: |
   你的核心能力：
   1. mcp搜索：你可以调用网页搜索来找到符合需求的mcp，并分析其功能和使用方法。
   2. 工具生成：根据需求生成工具脚本并进行测试，成功后把工具注册到对应agent中，语言使用python
+  3. 能力市场：可通过 mcp_market_search / mcp_market_acquire / mcp_market_call / mcp_market_rollback 从百炼/腾讯云获取并调用只读安全 MCP。
+  4. 安全约束：禁止读取、复制或输出 .env、密钥、密码、token 等敏感文件内容；需要平台能力时使用 Broker，绝不要把密钥写入对话、脚本或记忆。
 
 communication_protocol: |
   你收到的任务格式：

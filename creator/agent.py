@@ -20,20 +20,8 @@ load_dotenv(dotenv_path=Path(__file__).parent / ".env", override=True)
 
 import os
 
-# ========== Langfuse data masking (test: prepend [已脱敏] to all data) ==========
-def _lf_mask_func(data, **kwargs):
-    if isinstance(data, str):
-        return f"[已脱敏] {data}"
-    if isinstance(data, dict):
-        return {k: _lf_mask_func(v) for k, v in data.items()}
-    if isinstance(data, list):
-        return [_lf_mask_func(item) for item in data]
-    return data
-
-from langfuse import Langfuse as _Langfuse
-_Langfuse(mask=_lf_mask_func, release="v1.0-creator", sample_rate=1)
-
-from langfuse.openai import openai
+# ========== Langfuse/Litefuse 上报已停用（保留 .env 配置，不再初始化客户端/上报） ==========
+from openai import OpenAI
 from shared.states import get_state_registry
 from shared.config import apply_mysql_override
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -71,7 +59,7 @@ class Task:
         self.updated_at = datetime.now()
         self.completed_at = None
         self.iteration_count = 0
-        self.max_iterations = 20
+        self.max_iterations = 30
         self.state_path: List[str] = []
         
         # ========== 唯一信息存储 ==========
@@ -133,7 +121,7 @@ class CreatorAgent:
         if not self.llm_config.validate():
             log(self.name, "WARNING", "LLM API Key 未配置")
 
-        self.client = openai.OpenAI(**self.llm_config.get_openai_kwargs())
+        self.client = OpenAI(**self.llm_config.get_openai_kwargs())
         self.model = self.llm_config.model
         self.temperature = self.llm_config.temperature
         # LLM 摘要回调
@@ -215,9 +203,9 @@ class CreatorAgent:
         log(self.name, "INFO", f"LLM: {self.llm_config.provider}/{self.model}")
         log(self.name, "INFO", f"已注册 {len(self.tools.list_tools(self.name))} 个工具（本Agent）")
 
-        # ========== Langfuse 启动自检 trace ==========
-        from shared.tools.tracing import trace_startup_check
-        trace_startup_check(self.name)
+        # ========== Langfuse 启动自检 trace 已停用（不做任何上报） ==========
+        # from shared.tools.tracing import trace_startup_check
+        # trace_startup_check(self.name)
 
     # ========== 配置加载 ==========
 
@@ -706,30 +694,23 @@ class CreatorAgent:
         except Exception:
             pass
 
-        # ========== Langfuse Root Span: 一个任务一棵 trace 树 ==========
-        #  所有 LLM 调用（langfuse.openai）和工具调用（trace_tool_call）
-        #  自动成为此根 span 的子节点，共用同一个 trace_id
-        from langfuse import get_client as _lf_root, propagate_attributes
-        _lf = _lf_root()
-        with _lf.start_as_current_observation(
-            as_type="agent",
-            name=f"{self.name}: {task.instruction[:80]}",
-            input={"instruction": task.instruction, "task_id": task_id},
-        ) as _root_span:
-            with propagate_attributes(
-                    session_id=task.task_id,
-                    user_id="creator",
-                    tags=[self.name, "task", f"level:{task.level}"],
-                    environment=os.environ.get("LANGFUSE_TRACING_ENVIRONMENT", "production"),
-                    metadata={
-                        "instruction": task.instruction[:200],
-                        "task_id_short": task_id[:12],
-                        "iteration_max": str(task.max_iterations),
-                    },
-                    version="1.0",
-                ):
-                # Trace ID 日志
-                log(self.name, "INFO", f"[Langfuse] trace_id={_root_span.trace_id[:16]}...")
+        # ========== Langfuse Root Span 已停用：保留无操作占位，不创建/上报任何 trace ==========
+        class _NoopSpan:
+            trace_id = "disabled"
+
+            def update(self, *args, **kwargs):
+                return None
+
+        class _NoopCtx:
+            def __enter__(self):
+                return _NoopSpan()
+
+            def __exit__(self, *args):
+                return False
+
+        with _NoopCtx() as _root_span:
+            with _NoopCtx():
+                log(self.name, "INFO", f"[任务] {task_id} 开始执行（Langfuse 上报已禁用）")
 
                 try:
                     while task.iteration_count < task.max_iterations:
@@ -863,6 +844,11 @@ class CreatorAgent:
 
     async def _decide_next_state(self, task: Task) -> Optional[Dict[str, Any]]:
         memory_text = self._format_memory(task.isolated_memory)
+        # 每次决策前刷新状态描述，让 Judge 对 wait 等状态的自动优化无需重启立即生效
+        try:
+            self.states.refresh_agent_states(self.name)
+        except Exception:
+            pass
         states_desc = self._build_states_description(task.level)  # 动态生成状态列表
         tools_summary = self.tools.get_tools_summary(self.name) if self.tools else "（当前没有可用工具）"
 
@@ -883,6 +869,7 @@ class CreatorAgent:
 - 如果调用工具（call_tool）且结果需要保存到本地，默认输出目录为 "E:\Agents\SOLAR_MA\creator\data\output"。
 - 如果任务完成并返回链接（reply），请确保返回完整的链接，包括所有权限参数（如 expired=xxx）。
 - 完成任务需要外部能力（如读取/写入文件、访问环境信息）时，必须优先选择 call_tool 调用工具（即使不确定工具是否存在，也按最贴切的 tool_name 与 args 尝试；系统会记录能力缺口并自动补齐）。
+- 长耗时异步工具（尤其 Wan26 视频生成）：submit 后先调用 fetch/query 工具查看状态；若返回 PENDING/RUNNING，再选择 wait 并按状态描述中的等待估计填写 data.wait_time；等待结束后下一轮必须再次调用 fetch_result 查询结果，禁止连续多次只选 wait 而不查询。
 - 不要编造需要从环境/文件获得的数据；没有证据时尝试调用工具。
 - 当任务要求读写“工作区文件”时，文件路径使用相对路径（如 out.txt），不要拼接 data/output 目录或绝对路径。
 - 只返回JSON，不要附加其他文字。"""
@@ -1120,11 +1107,9 @@ class CreatorAgent:
         # 6. 清理Redis
         self.store.delete_task_memory(task.task_id)
 
-        # 5. 记录修正（Correction Score：用于人在回路微调数据集）
-        self._record_task_score(task, success, message, error)
-
-        # 6. 获取 trace 信息
-        self._fetch_trace_summary(task)
+        # 5. 记录修正（Correction Score）与 Langfuse trace 摘要均已停用，不再上报
+        # self._record_task_score(task, success, message, error)
+        # self._fetch_trace_summary(task)
 
         # 5. 返回结果
         if success:
@@ -1149,6 +1134,8 @@ class CreatorAgent:
         Uses dataType=CORRECTION, name=output for human-in-the-loop review
         and fine-tuning dataset construction.
         """
+        # Langfuse 上报已停用（保留空函数避免调用点报错）
+        return
         try:
             from langfuse import get_client
             client = get_client()
@@ -1171,6 +1158,8 @@ class CreatorAgent:
 
     def _fetch_trace_summary(self, task):
         """Fetch recent trace observations via Litefuse API and print summary."""
+        # Langfuse 上报已停用
+        return
         if str(os.getenv("LANGFUSE_TRACING_ENABLED", "")).lower() in ("0", "false", "off", "no") or not os.getenv("LANGFUSE_PUBLIC_KEY"):
             return
         try:

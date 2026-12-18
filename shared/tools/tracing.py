@@ -14,6 +14,9 @@ from contextlib import asynccontextmanager
 from typing import Optional, Dict, Any, AsyncIterator
 import time
 
+# Langfuse/Litefuse 上报已全局停用：保留函数接口与本地配置，但不再初始化客户端、创建 span 或上传数据
+LANGFUSE_REPORTING_ENABLED = False
+
 
 class _ToolTraceSpan:
     """工具调用 trace span 包装器"""
@@ -76,6 +79,10 @@ async def trace_tool_call(
         task_id: 关联的任务 ID（写入 metadata）
         agent_name: agent 名称
     """
+    if not LANGFUSE_REPORTING_ENABLED:
+        # 停用上报：直接返回无操作 span，不创建 Langfuse trace
+        yield _ToolTraceSpan(None, None, tool_name)
+        return
     client = None
     obs_ctx = None
     span = None
@@ -153,6 +160,8 @@ def trace_startup_check(agent_name: str = "creator"):
 
     调用方式：在 CreatorAgent.__init__ 末尾调用 trace_startup_check("creator")
     """
+    # Langfuse 上报已停用
+    return
     print(f"[tracing] 🚀 启动自检 trace: {agent_name}")
 
     client = None

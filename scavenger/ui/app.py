@@ -2,6 +2,7 @@
 
 import os
 import sys
+import os
 import threading
 import uvicorn
 import time
@@ -528,16 +529,21 @@ if __name__ in {"__main__", "__mp_main__"}:
     print("=" * 50)
 
     # ========== 在后台线程启动 FastAPI ==========
-    api_thread = threading.Thread(target=start_api, daemon=True)
-    api_thread.start()
-    
-    # 等待一下让 API 启动
-    time.sleep(1)
-    
-    if not is_port_in_use(7862):
-        print("✅ FastAPI 已在后台启动 (端口 7862)")
+    managed_api = str(os.getenv("SOLAR_UI_MANAGED_API", "0")).lower() in ("1", "true", "on", "yes")
+    if managed_api:
+        print("ℹ️ API 由外部启动器 (launch.py) 托管，跳过 UI 内置 FastAPI")
+    elif is_port_in_use(7862):
+        print("ℹ️ 端口 7862 已有 API 服务，跳过 UI 内置 FastAPI")
     else:
-        print("⚠️ FastAPI 启动失败，端口 7862 已被占用")
+        api_thread = threading.Thread(target=start_api, daemon=True)
+        api_thread.start()
+        deadline = time.time() + 8
+        while time.time() < deadline and not is_port_in_use(7862):
+            time.sleep(0.2)
+        if is_port_in_use(7862):
+            print("✅ FastAPI 已在后台启动 (端口 7862)")
+        else:
+            print("⚠️ FastAPI 启动失败：端口 7862 未监听")
 
     # ========== 启动 NiceGUI UI（主线程） ==========
     ui.run(
@@ -546,5 +552,6 @@ if __name__ in {"__main__", "__mp_main__"}:
         title="SOLAR_MA scavenger",
         favicon="✨",
         dark=False,
-        show=False
+        show=False,
+        reload=False,
     )

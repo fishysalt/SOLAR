@@ -26,6 +26,7 @@ from nicegui import ui
 from conductor.ui.components.avatar import get_avatar_html, DEFAULT_EMOTION, EMOTION_MAPPING
 from conductor.ui.components.task_list import create_task_list
 from conductor.ui.components.task_detail import create_task_detail
+from shared.ui_media import render_media_html
 
 import logging
 logging.getLogger("nicegui").setLevel(logging.ERROR)
@@ -111,6 +112,7 @@ class UIState:
         self.agent_status: Dict[str, Any] = {}
         self.memory_loaded: bool = False
         self.detail_fingerprint: Optional[str] = None
+        self.detail_state_fingerprint: Optional[str] = None
         self.stream_fingerprint: Optional[str] = None
         self.system_fingerprint: Optional[str] = None
         self.is_polling: bool = False
@@ -124,17 +126,20 @@ class UIState:
         self.current_task_id = task_id
         self.current_view = "detail"
         self.detail_fingerprint = None
+        self.detail_state_fingerprint = None
 
     def go_back(self):
         self.current_view = "chat"
         self.current_task_id = None
         self.detail_fingerprint = None
+        self.detail_state_fingerprint = None
 
     def switch_page(self, page: str):
         self.current_page = page
         self.current_view = "chat"
         self.current_task_id = None
         self.detail_fingerprint = None
+        self.detail_state_fingerprint = None
 
 
 state = UIState()
@@ -186,6 +191,10 @@ def sync_chat_messages() -> None:
                     ui.label(content).classes("text-xs text-gray-400 font-mono w-full text-center py-0.5")
                 else:
                     ui.chat_message(text=content, sent=False, avatar=get_avatar_html(state.emotion, 40))
+                media_src = msg.get("media_text") or content
+                media_html = render_media_html(media_src, api_base=API_BASE)
+                if media_html:
+                    ui.html(media_html).classes("w-full")
         state.rendered_message_count = len(state.messages)
         if chat_scroll is not None:
             try:
@@ -266,9 +275,11 @@ def _handle_task_transitions(old_cache: Dict[str, str]) -> bool:
             # 首次加载基线，不为历史任务刷屏
             continue
         if status == "awaiting_confirmation":
-            append_message({"role": "assistant", "content": f"💬 任务等待确认：{str(t.get('final_result') or '')[:500]}\n（在任务详情输入 '确认' 结束任务，或输入修改要求继续）"})
+            append_message({"role": "assistant", "content": f"💬 任务等待确认：{str(t.get('final_result') or '')[:500]}\n（在任务详情输入 '确认' 结束任务，或输入修改要求继续）",
+                            "media_text": str(t.get('final_result') or '')})
         elif status == "completed":
-            append_message({"role": "assistant", "content": f"✅ 任务已完成：{str(t.get('final_result') or '')[:500]}"})
+            append_message({"role": "assistant", "content": f"✅ 任务已完成：{str(t.get('final_result') or '')[:500]}",
+                            "media_text": str(t.get('final_result') or '')})
         elif status == "failed":
             append_message({"role": "assistant", "content": f"❌ 任务失败：{str(t.get('error') or '')[:500]}"})
         if state.current_view == "detail" and state.current_task_id == tid:
@@ -316,10 +327,9 @@ async def refresh_tasks_once(initial: bool = False) -> None:
         if not initial and state.current_view == "detail" and state.current_task_id:
             # 仅当详情任务状态变化时刷新详情内容
             cur = next((t for t in state.tasks if t.get("task_id") == state.current_task_id), None)
-            old_detail_fp = state.detail_fingerprint
             if cur is not None:
                 new_fp = _fingerprint({"s": cur.get("status"), "r": cur.get("final_result"), "e": cur.get("error")})
-                if old_detail_fp and new_fp != old_detail_fp:
+                if state.detail_state_fingerprint and new_fp != state.detail_state_fingerprint:
                     schedule(load_task_detail(state.current_task_id))
     if isinstance(activity_resp, dict) and not activity_resp.get("_error"):
         activities = activity_resp.get("activities") or []
@@ -497,6 +507,9 @@ async def load_task_detail(task_id: str) -> None:
             return
         if data.get("_error"):
             data = {"error": data.get("_error")}
+        state.detail_state_fingerprint = _fingerprint({
+            "s": data.get("status"), "r": data.get("final_result"), "e": data.get("error"),
+        })
         state.detail_fingerprint = _fingerprint({
             "s": data.get("status"), "r": data.get("final_result"),
             "e": data.get("error"), "st": data.get("subtasks"),
@@ -584,13 +597,14 @@ async def load_memory(force: bool = False) -> None:
                 ui.label("⏳ 加载记忆...").classes("text-gray-400 p-4")
         except Exception:
             pass
-        perm, mems, docs = await asyncio.gather(
+        perm, mems, docs, hot = await asyncio.gather(
             api_get("/api/memory/permanent", timeout=4.0),
             api_get("/api/memory/long-term?limit=50", timeout=4.0),
             api_get("/api/memory/rag-documents", timeout=4.0),
+            api_get("/api/memory/rag-hot?limit=12", timeout=4.0),
         )
         state.memory_loaded = True
-        _render_memory(perm, mems, docs)
+        _render_memory(perm, mems, docs, hot)
     except Exception as e:
         if memory_content is not None:
             try:
@@ -623,7 +637,7 @@ async def _delete_rag_async(filename: str) -> None:
     await load_memory(force=True)
 
 
-def _render_memory(perm_resp: Dict[str, Any], mem_resp: Dict[str, Any], docs_resp: Dict[str, Any]) -> None:
+def _render_memory(perm_resp: Dict[str, Any], mem_resp: Dict[str, Any], docs_resp: Dict[str, Any], hot_resp: Optional[Dict[str, Any]] = None) -> None:
     if memory_content is None:
         return
     try:
@@ -661,6 +675,36 @@ def _render_memory(perm_resp: Dict[str, Any], mem_resp: Dict[str, Any], docs_res
                 with ui.row().classes("w-full justify-between items-center"):
                     ui.label("知识文档列表").classes("text-sm text-gray-500")
                     ui.button("刷新", on_click=lambda: schedule(load_memory(force=True))).props("flat size=sm")
+                # 热门 RAG 经验条目（跨 Agent，带价值分数）
+                hot_entries = (hot_resp or {}).get("entries") or []
+                ui.label("🔥 热门 RAG 条目（按价值分数排序，跨 Agent 汇总）").classes("font-bold text-sm text-gray-600 mt-2")
+                if not hot_entries:
+                    ui.label("暂无 RAG 经验条目").classes("text-gray-400 py-2")
+                else:
+                    for entry in hot_entries:
+                        with ui.row().classes("w-full justify-between items-start border-b border-gray-100 py-2 gap-3"):
+                            with ui.column().classes("flex-1 gap-1"):
+                                with ui.row().classes("items-center gap-2 flex-wrap"):
+                                    score_val = float(entry.get("score") or 0.0)
+                                    score_color = "green" if score_val >= 0.6 else ("orange" if score_val >= 0.35 else "grey")
+                                    ui.badge(f"分数 {score_val:.3f}", color=score_color)
+                                    ui.label(f"{entry.get('agent')} / {entry.get('category')}").classes("text-xs font-mono text-gray-500")
+                                    if entry.get("is_hint"):
+                                        ui.badge("hint", color="blue")
+                                    ui.label(f"# {entry.get('id')}").classes("text-xs text-gray-400")
+                                ui.label(str(entry.get("preview", ""))[:240]).classes("text-sm text-gray-800 whitespace-pre-wrap")
+                                meta_parts = [
+                                    f"帮助率 {float(entry.get('help_score') or 0):.2f}",
+                                    f"时效 {float(entry.get('recency') or 0):.2f}",
+                                    f"吸收 {float(entry.get('absorption_credit') or 0):.2f}",
+                                    f"使用 {entry.get('usage_count', 0)} 次",
+                                ]
+                                if entry.get("tools"):
+                                    meta_parts.append("工具: " + ", ".join(str(x) for x in entry.get("tools", [])[:3]))
+                                ui.label(" · ".join(meta_parts)).classes("text-xs text-gray-400")
+                                ui.label(f"创建: {str(entry.get('created_at', ''))[:16]}").classes("text-xs text-gray-400")
+                ui.separator().classes("my-2")
+                ui.label("📄 知识文档列表").classes("text-sm text-gray-500")
                 docs = (docs_resp or {}).get("documents") or []
                 if not docs:
                     ui.label("暂无知识文档").classes("text-gray-400 py-4")

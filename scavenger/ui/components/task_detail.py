@@ -2,6 +2,8 @@
 
 from nicegui import ui
 from typing import Dict, Any, Optional, Callable
+import os
+from shared.ui_media import render_media_html
 
 
 def create_task_detail(
@@ -79,6 +81,10 @@ def create_task_detail(
                             ui.label(st.get("agent_name", "unknown")).classes("font-mono text-sm")
                             ui.label(st.get("instruction", "")[:40]).classes("text-sm text-gray-600")
                         ui.label(st.get("status", "")).classes("text-xs text-gray-400")
+                    sub_media_text = "\n".join(str(st.get(k) or "") for k in ("result", "final_result", "message", "output") if st.get(k))
+                    sub_media_html = render_media_html(sub_media_text, api_base=os.getenv("SCAVENGER_API_URL") or "http://localhost:7862")
+                    if sub_media_html:
+                        ui.html(sub_media_html).classes("w-full")
         else:
             with ui.card().classes("w-full bg-gray-50"):
                 ui.label("暂无子任务").classes("text-sm text-gray-400")
@@ -88,6 +94,9 @@ def create_task_detail(
             with ui.card().classes("w-full bg-green-50 border border-green-200"):
                 ui.label("✅ 结果").classes("font-bold text-sm text-green-700")
                 ui.label(final_result).classes("text-base")
+                media_html = render_media_html(final_result, api_base=os.getenv("SCAVENGER_API_URL") or "http://localhost:7862")
+                if media_html:
+                    ui.html(media_html).classes("w-full")
         
         # 错误
         if error:

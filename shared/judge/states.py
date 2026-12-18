@@ -228,6 +228,18 @@ async def handle_apply(agent, task, data: Dict[str, Any]) -> Optional[Dict[str, 
                     results.append(m)
     except Exception as e:
         results.append({"ok": False, "action_type": "rag_maintenance", "error": str(e)})
+    # 每次巡检也自动优化 Creator 的 wait 状态：根据最近 Wan26 视频生成总用时更新等待估计
+    try:
+        trigger = getattr(task, "trigger", {}) or {}
+        if trigger.get("trigger_type") == "auto_inspection":
+            from shared.evolution import wait_estimates
+            wres = wait_estimates.refresh_creator_wait_state(
+                task.eval_no, mysql_config=getattr(agent, "mysql_config", None)
+            )
+            if wres.get("changed") or not wres.get("ok"):
+                results.append(wres)
+    except Exception as e:
+        results.append({"ok": False, "action_type": "wait_estimate_patch", "error": str(e)})
     ctx["action_results"] = results
     try:
         store.update_evaluation(task.eval_no, actions={"requested": actions, "results": results})

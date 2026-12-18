@@ -155,6 +155,13 @@ def _append_tool_event(task, agent_name: str, tool_name: str, tool_args, *,
         })
     except Exception:
         pass
+    try:
+        from shared.evolution import wait_estimates
+        wait_estimates.observe_tool_event(
+            task, agent_name, tool_name, tool_args, result, success, elapsed
+        )
+    except Exception:
+        pass
 
 
 def _add_correction_score(
@@ -175,6 +182,8 @@ def _add_correction_score(
         error: 实际错误信息
         expected: 期望的正确输出
     """
+    # Langfuse 上报已停用（不再写入 correction score）
+    return
     try:
         from langfuse import get_client
         client = get_client()

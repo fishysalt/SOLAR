@@ -29,12 +29,16 @@ JUDGE_API_PORT = 7865
 
 # ========== 启动函数 ==========
 
-def _make_sub_env(agent_name: str) -> dict:
+def _make_sub_env(agent_name: str, ui: bool = False) -> dict:
     """构建子进程环境变量，清理从父进程继承的 LANGFUSE_* 变量"""
     env = {**os.environ, "AGENT_NAME": agent_name}
     for key in list(env.keys()):
         if key.startswith("LANGFUSE_"):
             del env[key]
+    if ui:
+        # UI 进程由 launch.py 统一托管 API，避免 UI 再起一套 FastAPI 抢占端口
+        env["SOLAR_UI_MANAGED_API"] = "1"
+        env["NICEGUI_RELOAD"] = "false"
     return env
 
 
@@ -77,7 +81,7 @@ def start_agent(agent_name: str, start_api: bool = True, start_ui: bool = True):
                 sys.executable, "-m", f"{agent_name}.ui.app"
             ],
             cwd=str(PROJECT_ROOT),
-            env=_make_sub_env(agent_name)
+            env=_make_sub_env(agent_name, ui=True)
         )
         processes.append((f"{agent_name}-ui", ui_proc))
         time.sleep(1.0)
@@ -114,7 +118,8 @@ def start_conductor(start_api: bool = True, start_ui: bool = True):
             [
                 sys.executable, "-m", "conductor.ui.app"
             ],
-            cwd=str(PROJECT_ROOT)
+            cwd=str(PROJECT_ROOT),
+            env=_make_sub_env("conductor", ui=True)
         )
         processes.append(("conductor-ui", ui_proc))
         time.sleep(1.5)

@@ -2,6 +2,8 @@
 
 from nicegui import ui
 from typing import Dict, Any, Optional, Callable
+import os
+from shared.ui_media import render_media_html
 
 
 def create_task_detail(
@@ -73,6 +75,9 @@ def create_task_detail(
             with ui.card().classes("w-full bg-green-50 border border-green-200"):
                 ui.label("✅ 结果").classes("font-bold text-sm text-green-700")
                 ui.markdown(f"**{final_result}**").classes("text-base")
+                media_html = render_media_html(final_result, api_base=os.getenv("ENGINEER_API_URL") or "http://localhost:7863")
+                if media_html:
+                    ui.html(media_html).classes("w-full")
 
         if error:
             with ui.card().classes("w-full bg-red-50 border border-red-200"):

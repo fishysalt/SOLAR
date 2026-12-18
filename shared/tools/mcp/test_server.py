@@ -68,7 +68,8 @@ def handle_request(request: dict) -> dict:
         # ========== Langfuse 服务端 span ==========
         traceparent = meta.get("traceparent", "")
         server_span = None
-        if traceparent:
+        # Langfuse 上报已停用
+        if False and traceparent:
             try:
                 from langfuse import get_client
                 lf = get_client()
