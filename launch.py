@@ -37,6 +37,10 @@ def _make_sub_env(agent_name: str) -> dict:
             del env[key]
     return env
 
+
+def _uvicorn_reload_enabled() -> bool:
+    return str(os.getenv("SOLAR_UVICORN_RELOAD", "0")).lower() in ("1", "true", "on", "yes")
+
 def start_agent(agent_name: str, start_api: bool = True, start_ui: bool = True):
     """启动单个Agent的两个服务"""
     if agent_name not in AGENT_PORTS:
@@ -49,14 +53,16 @@ def start_agent(agent_name: str, start_api: bool = True, start_ui: bool = True):
     # 启动 FastAPI
     if start_api:
         print(f"📡 启动 {agent_name} FastAPI (端口 {ports['api']})...")
+        api_cmd = [
+            sys.executable, "-m", "uvicorn",
+            f"{agent_name}.api:app",
+            "--host", "0.0.0.0",
+            "--port", str(ports["api"]),
+        ]
+        if _uvicorn_reload_enabled():
+            api_cmd.append("--reload")
         api_proc = subprocess.Popen(
-            [
-                sys.executable, "-m", "uvicorn",
-                f"{agent_name}.api:app",
-                "--host", "0.0.0.0",
-                "--port", str(ports["api"]),
-                "--reload"
-            ],
+            api_cmd,
             cwd=str(PROJECT_ROOT),
             env=_make_sub_env(agent_name)
         )
@@ -86,14 +92,16 @@ def start_conductor(start_api: bool = True, start_ui: bool = True):
     # 启动 FastAPI
     if start_api:
         print(f"📡 启动 Conductor FastAPI (端口 {CONDUCTOR_API_PORT})...")
+        api_cmd = [
+            sys.executable, "-m", "uvicorn",
+            "conductor.api:app",
+            "--host", "0.0.0.0",
+            "--port", str(CONDUCTOR_API_PORT),
+        ]
+        if _uvicorn_reload_enabled():
+            api_cmd.append("--reload")
         api_proc = subprocess.Popen(
-            [
-                sys.executable, "-m", "uvicorn",
-                "conductor.api:app",
-                "--host", "0.0.0.0",
-                "--port", str(CONDUCTOR_API_PORT),
-                "--reload"
-            ],
+            api_cmd,
             cwd=str(PROJECT_ROOT)
         )
         processes.append(("conductor-api", api_proc))
@@ -206,19 +214,21 @@ def main():
 
     if args.all:
         agents_to_start = ["conductor", "creator", "scavenger", "engineer", "judge"]
-    elif args.conductor:
-        agents_to_start = ["conductor"]
-    elif args.creator:
-        agents_to_start = ["creator"]
-    elif args.scavenger:
-        agents_to_start = ["scavenger"]
-    elif args.engineer:
-        agents_to_start = ["engineer"]
-    elif args.judge:
-        agents_to_start = ["judge"]
     else:
-        # 默认只启动 Conductor
-        agents_to_start = ["conductor"]
+        selected = []
+        if args.conductor:
+            selected.append("conductor")
+        if args.creator:
+            selected.append("creator")
+        if args.scavenger:
+            selected.append("scavenger")
+        if args.engineer:
+            selected.append("engineer")
+        if args.judge:
+            selected.append("judge")
+        # 保持固定启动顺序；支持组合多个参数
+        order = ["conductor", "creator", "scavenger", "engineer", "judge"]
+        agents_to_start = [a for a in order if a in selected] if selected else ["conductor"]
 
     all_processes = []
 
