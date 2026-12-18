@@ -55,6 +55,10 @@ def snapshot_task_info(agent_name: str, task: Any, result: Optional[Dict[str, An
         "tool_calls": m["tool_calls"],
         "input_tokens": m["input_tokens"],
         "output_tokens": m["output_tokens"],
+        "llm_calls": m.get("llm_calls", 0),
+        "state_calls": m.get("state_calls", 0),
+        "repair_count": m.get("repair_count", 0),
+        "model": m.get("model", ""),
     }
 
 
@@ -87,8 +91,23 @@ async def score_and_record_task_async(
         "iteration_count": int(task_info.get("iteration_count", 0) or 0),
         "tool_calls": int(task_info.get("tool_calls", 0) or 0),
         "error_count": 1 if task_info.get("status") != "success" else 0,
+        "llm_calls": int(task_info.get("llm_calls", 0) or 0),
+        "state_calls": int(task_info.get("state_calls", 0) or 0),
+        "repair_count": int(task_info.get("repair_count", 0) or 0),
+        "model": str(task_info.get("model", "") or ""),
+        "status": str(task_info.get("status") or "success"),
     }
     store.upsert_task_metrics(agent_name, task_id, str(task_info.get("parent_task_id", "") or ""), m, mysql_config=mysql_config)
+    try:
+        from shared.evolution import task_chains
+        task_chains.on_task_scored(agent_name, task_id, float(record.get("score", 0) or 0), mysql_config=mysql_config)
+    except Exception:
+        pass
+    try:
+        from shared.evolution import guards
+        guards.on_task_scored(agent_name, task_id, float(record.get("score", 0) or 0), mysql_config=mysql_config)
+    except Exception:
+        pass
     trigger_id = None
     if score_id is not None and check_trigger:
         try:

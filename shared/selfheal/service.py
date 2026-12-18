@@ -159,6 +159,11 @@ async def intercept_subagent_failure(
         heal_result = {"status": "failed", "error": f"Engineer 调用异常: {e}", "task_id": task_id}
 
     heal_result = heal_result if isinstance(heal_result, dict) else {"status": "failed", "error": str(heal_result)}
+    try:
+        from shared.evolution import guards
+        guards.record_task_outcome(agent_name, task_id, heal_result.get("status") == "success")
+    except Exception:
+        pass
     if heal_result.get("status") == "success":
         try:
             update_case(repair_id, status=CASE_SUCCESS, final_error="", attempt_count=heal_result.get("attempts_used", 1))
@@ -260,4 +265,9 @@ async def finalize_subagent_result(
     else:
         if used:
             result.setdefault("used_categories", used)
+    try:
+        from shared.judge import metrics
+        metrics.finalize_task_metrics(agent, task, result)
+    except Exception:
+        pass
     return result

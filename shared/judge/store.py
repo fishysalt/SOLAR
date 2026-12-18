@@ -207,11 +207,34 @@ def ensure_judge_tables(mysql_config: Optional[Dict[str, Any]] = None) -> None:
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         """)
+        # 渐进式字段扩展（已有库自动补齐）
+        _ensure_columns(cur, "agent_task_metrics", [
+            ("llm_calls", "INT DEFAULT 0"),
+            ("state_calls", "INT DEFAULT 0"),
+            ("repair_count", "INT DEFAULT 0"),
+            ("model", "VARCHAR(200) DEFAULT ''"),
+            ("status", "VARCHAR(30) DEFAULT ''"),
+        ])
         cur.close()
     finally:
         conn.close()
     with _LOCK:
         _ENSURED.add(key)
+
+
+def _ensure_columns(cur, table: str, columns: List[tuple]) -> None:
+    for col, ddl in columns:
+        try:
+            cur.execute(
+                "SELECT COUNT(*) c FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
+                (table, col),
+            )
+            row = cur.fetchone()
+            if row and int(row.get("c") or 0) == 0:
+                cur.execute(f"ALTER TABLE `{table}` ADD COLUMN `{col}` {ddl}")
+        except Exception:
+            pass
 
 
 # ========== 评分记录 / 分数 / 指标 ==========
@@ -296,13 +319,16 @@ def upsert_task_metrics(
             """
             INSERT INTO agent_task_metrics
                 (agent_name, task_id, parent_task_id, input_tokens, output_tokens, total_tokens,
-                 duration_ms, iteration_count, tool_calls, error_count)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                 duration_ms, iteration_count, tool_calls, error_count,
+                 llm_calls, state_calls, repair_count, model, status)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON DUPLICATE KEY UPDATE
                 parent_task_id=VALUES(parent_task_id), input_tokens=VALUES(input_tokens),
                 output_tokens=VALUES(output_tokens), total_tokens=VALUES(total_tokens),
                 duration_ms=VALUES(duration_ms), iteration_count=VALUES(iteration_count),
-                tool_calls=VALUES(tool_calls), error_count=VALUES(error_count)
+                tool_calls=VALUES(tool_calls), error_count=VALUES(error_count),
+                llm_calls=VALUES(llm_calls), state_calls=VALUES(state_calls),
+                repair_count=VALUES(repair_count), model=VALUES(model), status=VALUES(status)
             """,
             (
                 agent_name, str(task_id), str(parent_task_id or ""),
@@ -310,6 +336,11 @@ def upsert_task_metrics(
                 int(metrics.get("total_tokens", 0) or 0), int(metrics.get("duration_ms", 0) or 0),
                 int(metrics.get("iteration_count", 0) or 0), int(metrics.get("tool_calls", 0) or 0),
                 int(metrics.get("error_count", 0) or 0),
+                int(metrics.get("llm_calls", 0) or 0),
+                int(metrics.get("state_calls", 0) or 0),
+                int(metrics.get("repair_count", 0) or 0),
+                str(metrics.get("model", "") or "")[:200],
+                str(metrics.get("status", "") or "")[:30],
             ),
         )
         cur.close()

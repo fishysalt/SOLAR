@@ -110,9 +110,36 @@ class JudgeAgent:
                 temperature=0.2,
                 max_tokens=max_tokens,
             )
-            return resp.choices[0].message.content or ""
+            usage = getattr(resp, "usage", None)
+            inp = int(getattr(usage, "prompt_tokens", 0) or 0) if usage is not None else 0
+            out = int(getattr(usage, "completion_tokens", 0) or 0) if usage is not None else 0
+            return resp.choices[0].message.content or "", inp, out
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, _sync)
+        content, inp, out = await loop.run_in_executor(None, _sync)
+        task = self._current_task
+        if task is not None:
+            try:
+                u = getattr(task, "llm_usage", None)
+                if not isinstance(u, dict):
+                    u = {"input_tokens": 0, "output_tokens": 0, "llm_calls": 0, "model": self.model}
+                    task.llm_usage = u
+                u["input_tokens"] = int(u.get("input_tokens", 0) or 0) + inp
+                u["output_tokens"] = int(u.get("output_tokens", 0) or 0) + out
+                u["llm_calls"] = int(u.get("llm_calls", 0) or 0) + 1
+                u["model"] = self.model
+                from shared.judge import store as _store
+                _store.upsert_task_metrics("judge", f"judge_eval_{getattr(task, 'eval_no', 0)}", "", {
+                    "input_tokens": u["input_tokens"], "output_tokens": u["output_tokens"],
+                    "total_tokens": u["input_tokens"] + u["output_tokens"],
+                    "duration_ms": int((datetime.now() - getattr(task, "started_at", datetime.now())).total_seconds() * 1000),
+                    "iteration_count": getattr(task, "iteration_count", 0),
+                    "tool_calls": 0, "error_count": 0, "llm_calls": u["llm_calls"],
+                    "state_calls": getattr(task, "iteration_count", 0), "repair_count": 0,
+                    "model": self.model, "status": "running",
+                })
+            except Exception:
+                pass
+        return content
 
     async def _run_state(self, task: JudgeTask, state_id: str) -> Optional[Dict[str, Any]]:
         info = self.states.get_state(state_id)
@@ -123,7 +150,27 @@ class JudgeAgent:
         except Exception:
             pass
         task.state_path.append(state_id)
-        return await info.handler(self, task, {})
+        try:
+            from shared.evolution import state_stats
+            state_stats.record_state_selected(self.name, state_id)
+        except Exception:
+            pass
+        try:
+            result = await info.handler(self, task, {})
+            try:
+                from shared.evolution import state_stats
+                failed = isinstance(result, dict) and str(result.get("status") or "") == "failed"
+                state_stats.record_state_outcome(self.name, state_id, not failed)
+            except Exception:
+                pass
+            return result
+        except Exception:
+            try:
+                from shared.evolution import state_stats
+                state_stats.record_state_outcome(self.name, state_id, False)
+            except Exception:
+                pass
+            raise
 
     async def run_evaluation(self, trigger: Dict[str, Any]) -> Dict[str, Any]:
         """执行一次完整评估（由触发队列/手动接口调用）。"""
@@ -134,6 +181,13 @@ class JudgeAgent:
             task_id=f"judge_eval_{eval_no}_{uuid.uuid4().hex[:6]}",
             trigger=trigger, eval_no=eval_no,
         )
+        task.started_at = datetime.now()
+        task.llm_usage = {"input_tokens": 0, "output_tokens": 0, "llm_calls": 0, "model": self.model}
+        try:
+            from shared.evolution import state_stats
+            state_stats.record_state_selected("judge", f"evaluation:{trigger.get('trigger_type', '')}")
+        except Exception:
+            pass
         self._current_task = task
         state_order = ["judge_collect", "judge_assess", "judge_inspect", "judge_decide", "judge_apply", "judge_record", "judge_report"]
         try:

@@ -37,6 +37,7 @@ class TaskRequestV2(TaskRequest):
     skip_heal: Optional[bool] = False
     async_mode: Optional[bool] = False
     parent_task_id: Optional[str] = ""
+    rag_replan: Optional[Dict[str, Any]] = None
 
 
 class TaskCancelRequest(BaseModel):
@@ -110,6 +111,7 @@ async def handle_task(request: TaskRequestV2):
                 skip_heal=bool(request.skip_heal),
                 repair_id="",
                 parent_task_id=request.parent_task_id or "",
+                rag_replan=request.rag_replan,
             )
         result = await engineer.handle_task(
             instruction=request.instruction,
@@ -122,6 +124,7 @@ async def handle_task(request: TaskRequestV2):
             skip_heal=bool(request.skip_heal),
             async_mode=False,
             parent_task_id=request.parent_task_id or "",
+            rag_replan=request.rag_replan,
         )
         return result
     except Exception as e:

@@ -540,7 +540,7 @@ class ConductorAgent:
         if task is not None:
             try:
                 from shared.judge.metrics import accumulate_usage
-                accumulate_usage(task, response)
+                accumulate_usage(task, response, agent_name="conductor", model=self.model)
             except Exception:
                 pass
         return response.choices[0].message.content
@@ -718,6 +718,11 @@ class ConductorAgent:
                     recovery.save_task_checkpoint(self.name, task)
                 except Exception:
                     pass
+                try:
+                    from shared.judge import metrics
+                    metrics.persist_task_metrics(task, "conductor", status="running")
+                except Exception:
+                    pass
 
                 # 3. 检查是否应该结束循环
                 if task.status in [TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.AWAITING_CONFIRMATION]:
@@ -822,6 +827,14 @@ class ConductorAgent:
 只返回JSON。"""
 
         try:
+            from shared.evolution import guards
+            guard_hint = guards.collect_prompt_guard_hint(self.name, task)
+            if guard_hint:
+                system_prompt = system_prompt + "\n\n" + guard_hint
+        except Exception:
+            pass
+
+        try:
             content = await self._call_llm_async(system_prompt, user_prompt, task=task)
             log_with_timestamp(self.name, "INFO", f"LLM 原始响应: {content[:200]}...")
             return self._parse_json(content)
@@ -885,16 +898,56 @@ class ConductorAgent:
 
         task.state_path.append(state_id)
         try:
-            await state_info.handler(self, task, data)
+            from shared.evolution import state_stats
+            state_stats.record_state_selected(self.name, state_id)
+            from shared.judge import metrics as _metrics
+            _metrics.record_state_task_metric(task, state_id)
+        except Exception:
+            pass
+        try:
+            result = await state_info.handler(self, task, data)
+            try:
+                from shared.evolution import state_stats
+                failed = isinstance(result, dict) and (
+                    str(result.get("status") or "") in ("failed", "error", "cancelled")
+                    or bool(result.get("terminal_failed"))
+                )
+                state_stats.record_state_outcome(self.name, state_id, not failed)
+            except Exception:
+                pass
         except Exception as e:
             log_with_timestamp(self.name, "ERROR", f"状态执行异常 {state_id}: {e}", error=True)
+            try:
+                from shared.evolution import state_stats
+                state_stats.record_state_outcome(self.name, state_id, False)
+            except Exception:
+                pass
 
     # ========== 状态处理器包装方法（供 reply_to_task 和动态路由调用） ==========
 
     async def _handle_complete(self, task: Task, data: Dict) -> Dict[str, Any]:
         """包装 complete 状态处理器，供 reply_to_task 调用"""
         from shared.states.handlers.complete import handle_complete
-        return await handle_complete(self, task, data)
+        try:
+            from shared.evolution import state_stats
+            state_stats.record_state_selected(self.name, "complete")
+        except Exception:
+            pass
+        try:
+            result = await handle_complete(self, task, data)
+            try:
+                from shared.evolution import state_stats
+                state_stats.record_state_outcome(self.name, "complete", True)
+            except Exception:
+                pass
+            return result
+        except Exception:
+            try:
+                from shared.evolution import state_stats
+                state_stats.record_state_outcome(self.name, "complete", False)
+            except Exception:
+                pass
+            raise
 
     # ========== 真异步子任务通信 ==========
 
@@ -1225,6 +1278,14 @@ class ConductorAgent:
         try:
             from shared.selfheal import recovery
             recovery.finish_task_checkpoint(self.name, task)
+        except Exception:
+            pass
+        try:
+            from shared.judge import metrics
+            metrics.finalize_task_metrics(
+                task, "conductor",
+                {"status": "success" if task.status == TaskStatus.COMPLETED else "failed"},
+            )
         except Exception:
             pass
         # 评估者线：Conductor 主任务评分 + 每 20 个主任务自动巡检计数 + 信息流

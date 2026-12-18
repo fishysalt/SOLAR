@@ -30,7 +30,7 @@ def save_task_checkpoint(
         mem = list(getattr(task, "isolated_memory", None) or [])
         extra_all = dict(extra or {})
         # 将 Engineer heal 上下文等可序列化字段一起保存
-        for attr in ("heal_context", "attempt_no", "skip_heal", "async_mode", "pending_call", "parent_task_id"):
+        for attr in ("heal_context", "attempt_no", "skip_heal", "async_mode", "pending_call", "parent_task_id", "rag_replan"):
             if hasattr(task, attr):
                 extra_all.setdefault(attr, getattr(task, attr))
         conn = _connect(_cfg(mysql_config))

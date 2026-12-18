@@ -392,6 +392,19 @@ def _inspect_memory(limit: int = 6, mysql_config=None) -> Dict[str, Any]:
             counts = {r["category"]: r["c"] for r in cur.fetchall()}
             cur.execute(f"SELECT COUNT(*) c, COALESCE(SUM(LENGTH(instruction)+LENGTH(events_json)),0) total FROM `{t}`")
             agg = cur.fetchone() or {}
+            cur.execute(f"SELECT COUNT(*) c FROM `{t}` WHERE is_hint=1")
+            hint_count = int((cur.fetchone() or {}).get("c") or 0)
+            try:
+                cur.execute(f"SELECT COUNT(*) c FROM `{t}_cold`")
+                cold_count = int((cur.fetchone() or {}).get("c") or 0)
+            except Exception:
+                cold_count = 0
+            try:
+                cur.execute(f"SELECT retrieval_limit FROM `rag_categories_{agent}` WHERE name=%s", (rows[0]["category"] if long_rows else "",))
+                qrow = cur.fetchone()
+                # 类别配额属于每个类别，下面按类补充
+            except Exception:
+                pass
             candidates = []
             for r in long_rows:
                 cur.execute(f"SELECT id, category, instruction, events_json FROM `{t}` WHERE id=%s", (r["id"],))
@@ -408,6 +421,7 @@ def _inspect_memory(limit: int = 6, mysql_config=None) -> Dict[str, Any]:
             out[agent] = {
                 "categories": counts, "rows": int(agg.get("c") or 0),
                 "total_chars": int(agg.get("total") or 0), "long_candidates": candidates,
+                "hint_count": hint_count, "cold_count": cold_count,
             }
         except Exception:
             continue

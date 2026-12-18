@@ -228,6 +228,7 @@ async def _run_async_agent_task(agent, params: Dict[str, Any]) -> None:
             attempt_no=int(params.get("attempt_no") or 1),
             repair_id=params.get("repair_id") or "",
             parent_task_id=params.get("parent_task_id") or "",
+            rag_replan=params.get("rag_replan"),
             async_mode=True,
         )
     except TypeError:
@@ -265,6 +266,7 @@ async def submit_agent_task_async(
     attempt_no: int = 1,
     repair_id: str = "",
     parent_task_id: str = "",
+    rag_replan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """提交子任务并立即返回 accepted；后台执行最终结果落库并回调 Conductor。"""
     try:
@@ -304,6 +306,7 @@ async def submit_agent_task_async(
         "attempt_no": attempt_no,
         "repair_id": repair_id,
         "parent_task_id": parent_task_id,
+        "rag_replan": rag_replan,
     }
     bg = asyncio.create_task(_run_async_agent_task(agent, params))
     _BG_TASKS.add(bg)

@@ -62,6 +62,21 @@ def _connect(cfg: Dict[str, Any]):
     )
 
 
+def _ensure_columns(cur, table: str, columns: List[Tuple[str, str]]) -> None:
+    for col, ddl in columns:
+        try:
+            cur.execute(
+                "SELECT COUNT(*) c FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
+                (table, col),
+            )
+            row = cur.fetchone()
+            if row and int(row.get("c") or 0) == 0:
+                cur.execute(f"ALTER TABLE `{table}` ADD COLUMN `{col}` {ddl}")
+        except Exception:
+            pass
+
+
 def ensure_agent_experience_schema(agent: str, mysql_config: Optional[Dict[str, Any]] = None) -> None:
     """为单个 Agent 创建隔离的经验表，并写入默认类别。"""
     a = _agent(agent)
@@ -80,6 +95,7 @@ def ensure_agent_experience_schema(agent: str, mysql_config: Optional[Dict[str, 
                 name VARCHAR(100) NOT NULL,
                 description VARCHAR(500) DEFAULT '',
                 keywords TEXT,
+                retrieval_limit INT NOT NULL DEFAULT 3,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (id),
                 UNIQUE KEY uk_name (name)
@@ -106,6 +122,13 @@ def ensure_agent_experience_schema(agent: str, mysql_config: Optional[Dict[str, 
                 is_error TINYINT(1) NOT NULL DEFAULT 0,
                 error TEXT,
                 elapsed FLOAT DEFAULT 0,
+                hint_text TEXT,
+                is_hint TINYINT(1) NOT NULL DEFAULT 0,
+                absorbed_count INT NOT NULL DEFAULT 0,
+                absorption_credit FLOAT NOT NULL DEFAULT 0,
+                fused_help_rate FLOAT NULL,
+                fused_at DATETIME NULL,
+                merged_from_json TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (id),
                 KEY idx_category_created (category, created_at),
@@ -120,11 +143,45 @@ def ensure_agent_experience_schema(agent: str, mysql_config: Optional[Dict[str, 
                 injected_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 outcome TINYINT DEFAULT NULL,
                 finished_at DATETIME DEFAULT NULL,
+                weight FLOAT NOT NULL DEFAULT 1.0,
+                source VARCHAR(40) DEFAULT 'normal',
                 PRIMARY KEY (id),
                 KEY idx_exp (experience_id),
                 KEY idx_segment (segment_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         """)
+        cur.execute(f"""
+            CREATE TABLE IF NOT EXISTS `{t['experiences']}_cold` LIKE `{t['experiences']}`
+        """)
+        _ensure_columns(cur, f"{t['experiences']}_cold", [
+            ("original_id", "BIGINT DEFAULT 0"),
+            ("cold_reason", "VARCHAR(40) DEFAULT ''"),
+            ("merged_into", "BIGINT DEFAULT 0"),
+            ("cold_at", "DATETIME DEFAULT CURRENT_TIMESTAMP"),
+            ("hint_text", "TEXT"),
+            ("is_hint", "TINYINT(1) NOT NULL DEFAULT 0"),
+            ("absorbed_count", "INT NOT NULL DEFAULT 0"),
+            ("absorption_credit", "FLOAT NOT NULL DEFAULT 0"),
+            ("fused_help_rate", "FLOAT NULL"),
+            ("fused_at", "DATETIME NULL"),
+            ("merged_from_json", "TEXT"),
+        ])
+        _ensure_columns(cur, t["categories"], [
+            ("retrieval_limit", "INT NOT NULL DEFAULT 3"),
+        ])
+        _ensure_columns(cur, t["experiences"], [
+            ("hint_text", "TEXT"),
+            ("is_hint", "TINYINT(1) NOT NULL DEFAULT 0"),
+            ("absorbed_count", "INT NOT NULL DEFAULT 0"),
+            ("absorption_credit", "FLOAT NOT NULL DEFAULT 0"),
+            ("fused_help_rate", "FLOAT NULL"),
+            ("fused_at", "DATETIME NULL"),
+            ("merged_from_json", "TEXT"),
+        ])
+        _ensure_columns(cur, t["usage"], [
+            ("weight", "FLOAT NOT NULL DEFAULT 1.0"),
+            ("source", "VARCHAR(40) DEFAULT 'normal'"),
+        ])
         for cat in default_categories(a):
             cur.execute(
                 f"INSERT IGNORE INTO `{t['categories']}` (name, description, keywords) VALUES (%s, %s, %s)",
@@ -424,6 +481,9 @@ def record_injection(
     experience_ids: List[int],
     segment_id: str,
     mysql_config: Optional[Dict[str, Any]] = None,
+    *,
+    source: str = "normal",
+    weight: float = 1.0,
 ) -> int:
     """记录某条经验被注入到哪个任务段（outcome 待任务结束时回填）。"""
     if not experience_ids:
@@ -437,8 +497,9 @@ def record_injection(
         cur = conn.cursor()
         for eid in dict.fromkeys(int(x) for x in experience_ids):
             cur.execute(
-                f"INSERT INTO `{t['usage']}` (experience_id, segment_id, outcome) VALUES (%s, %s, NULL)",
-                (eid, str(segment_id)),
+                f"INSERT INTO `{t['usage']}` (experience_id, segment_id, outcome, weight, source) "
+                f"VALUES (%s, %s, NULL, %s, %s)",
+                (eid, str(segment_id), float(weight or 1.0), str(source or "normal")[:40]),
             )
             count += 1
         cur.close()
@@ -507,26 +568,106 @@ def _overlap(q_tokens: List[str], doc: str) -> float:
     return raw / max(1.0, denom)
 
 
-def _recent_usage_stats(conn, usage_table: str, exp_ids: List[int]) -> Dict[int, Tuple[int, int]]:
-    """返回 experience_id -> (最近10次已结束使用中的成功数, 总次数)。"""
+def load_usage_rows(conn, usage_table: str, exp_ids: List[int]) -> Dict[int, List[Dict[str, Any]]]:
+    """返回每个经验最近 10 次已结束使用的记录（含 weight/source/outcome/finished_at）。"""
     if not exp_ids:
         return {}
     ph = ",".join(["%s"] * len(exp_ids))
     cur = conn.cursor()
     cur.execute(
-        f"SELECT experience_id, outcome FROM `{usage_table}` "
+        f"SELECT experience_id, outcome, weight, source, finished_at, injected_at FROM `{usage_table}` "
         f"WHERE experience_id IN ({ph}) AND outcome IS NOT NULL ORDER BY id DESC",
         tuple(exp_ids),
     )
     rows = cur.fetchall()
     cur.close()
-    stats: Dict[int, List[int]] = {}
+    stats: Dict[int, List[Dict[str, Any]]] = {}
     for row in rows:
         eid = int(row["experience_id"])
         lst = stats.setdefault(eid, [])
         if len(lst) < 10:
-            lst.append(1 if int(row["outcome"]) == 1 else 0)
-    return {eid: (sum(lst), len(lst)) for eid, lst in stats.items()}
+            lst.append(row)
+    return stats
+
+
+def _recent_usage_stats(conn, usage_table: str, exp_ids: List[int]) -> Dict[int, Tuple[int, int]]:
+    """兼容接口：返回 experience_id -> (最近10次成功权重和, 权重和)。"""
+    rows_map = load_usage_rows(conn, usage_table, exp_ids)
+    out: Dict[int, Tuple[float, float]] = {}
+    for eid, rows in rows_map.items():
+        total_w = sum(max(0.0, float(r.get("weight") or 1.0)) for r in rows)
+        succ_w = sum(max(0.0, float(r.get("weight") or 1.0)) for r in rows if int(r.get("outcome") or 0) == 1)
+        out[eid] = (succ_w, total_w)
+    return out
+
+
+def _help_score_from_usage(row: Dict[str, Any], usage_rows: List[Dict[str, Any]]) -> Tuple[float, float, float]:
+    """计算平滑战绩帮助率；融合条目固定使用 10 次窗口（新使用逐步替换融合基线）。"""
+    fused = row.get("fused_help_rate")
+    if fused is not None:
+        fused_at = row.get("fused_at")
+        new_units = 0.0
+        succ_eff = 0.0
+        for u in usage_rows:
+            finished = u.get("finished_at")
+            if fused_at is not None and finished is not None and finished < fused_at:
+                continue
+            remain = max(0.0, 10.0 - new_units)
+            if remain <= 0:
+                break
+            w = min(max(0.0, float(u.get("weight") or 1.0)), remain)
+            new_units += w
+            if int(u.get("outcome") or 0) == 1:
+                succ_eff += w
+        succ_eff += float(fused) * max(0.0, 10.0 - new_units)
+        return (succ_eff + 1.0) / 12.0, succ_eff, 10.0
+    total_w = 0.0
+    succ_w = 0.0
+    for u in usage_rows:
+        remain = max(0.0, 10.0 - total_w)
+        if remain <= 0:
+            break
+        w = min(max(0.0, float(u.get("weight") or 1.0)), remain)
+        total_w += w
+        if int(u.get("outcome") or 0) == 1:
+            succ_w += w
+    return (succ_w + 1.0) / (total_w + 2.0), succ_w, total_w
+
+
+def compute_experience_value(
+    row: Dict[str, Any],
+    usage_rows: List[Dict[str, Any]],
+    q_tokens: Optional[List[str]] = None,
+    now: Optional[datetime] = None,
+    *,
+    include_relevance: bool = True,
+) -> Dict[str, float]:
+    """统一的经验价值计算：战绩 + 相关性 + 时效 + 压缩吸收累计分（封顶 1.0）。"""
+    now = now or datetime.now()
+    help_score, succ_w, total_w = _help_score_from_usage(row, usage_rows)
+    q = q_tokens or []
+    doc = f"{row.get('instruction') or ''} {row.get('hint_text') or ''} {str(row.get('events_json') or '')[:2000]}"
+    relevance = _overlap(q, doc) if q else 0.0
+    created = row.get("created_at")
+    age_days = 0.0
+    if isinstance(created, datetime):
+        age_days = max(0.0, (now - created).total_seconds() / 86400.0)
+    recency = math.exp(-age_days / 30.0)
+    credit = float(row.get("absorption_credit") or 0.0)
+    if include_relevance:
+        score = 0.55 * help_score + 0.25 * relevance + 0.20 * recency + credit
+    else:
+        score = 0.70 * help_score + 0.30 * recency + credit
+    return {
+        "help_score": help_score,
+        "relevance": relevance,
+        "recency": recency,
+        "credit": credit,
+        "value": max(0.0, min(1.0, score)),
+        "raw_value": score,
+        "succ_weight": succ_w,
+        "total_weight": total_w,
+    }
 
 
 def _format_event_line(ev: Dict[str, Any], budget: int = 260) -> str:
@@ -546,6 +687,12 @@ def _format_event_line(ev: Dict[str, Any], budget: int = 260) -> str:
 
 
 def _format_experience_block(row: Dict[str, Any], max_len: int = 480) -> str:
+    hint = str(row.get("hint_text") or "").strip() if int(row.get("is_hint") or 0) else ""
+    if hint:
+        text = f"[{row.get('category')}][usage_hint] {hint}"
+        if int(row.get("is_error") or 0):
+            text += "（反面提示）"
+        return text[:max_len]
     label = "反面经验" if int(row.get("is_error") or 0) else "成功经验"
     try:
         events = json.loads(row.get("events_json") or "[]")
@@ -568,7 +715,7 @@ def retrieve_experience_context(
     instruction: str,
     segment_id: str,
     *,
-    per_category: int = 2,
+    per_category: Optional[int] = None,
     max_chars: int = 1500,
     mysql_config: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[int]]:
@@ -586,6 +733,20 @@ def retrieve_experience_context(
     cfg = _cfg(a, mysql_config)
     q_tokens = _tokenize(instruction)
     now = datetime.now()
+    # 读取动态槽位配额
+    quotas: Dict[str, int] = {}
+    try:
+        conn_q = _connect(cfg)
+        try:
+            cur_q = conn_q.cursor()
+            cur_q.execute(f"SELECT name, retrieval_limit FROM `{t['categories']}`")
+            for qr in cur_q.fetchall() or []:
+                quotas[str(qr.get("name"))] = max(1, int(qr.get("retrieval_limit") or 3))
+            cur_q.close()
+        finally:
+            conn_q.close()
+    except Exception:
+        quotas = {}
     blocks: List[str] = []
     selected_ids: List[int] = []
     total_chars = 0
@@ -596,7 +757,9 @@ def retrieve_experience_context(
         for cat in matched:
             cur.execute(
                 f"""
-                SELECT id, category, instruction, events_json, success, is_error, error, created_at
+                SELECT id, category, instruction, events_json, success, is_error, error,
+                       hint_text, is_hint, absorbed_count, absorption_credit,
+                       fused_help_rate, fused_at, created_at
                 FROM `{t['experiences']}`
                 WHERE category=%s
                 ORDER BY id DESC
@@ -608,23 +771,16 @@ def retrieve_experience_context(
             if not rows:
                 continue
             ids = [int(r["id"]) for r in rows]
-            stats = _recent_usage_stats(conn, t["usage"], ids)
+            usage_map = load_usage_rows(conn, t["usage"], ids)
             scored = []
             for r in rows:
                 eid = int(r["id"])
-                succ, attempts = stats.get(eid, (0, 0))
-                help_score = (succ + 1.0) / (attempts + 2.0)  # 平滑先验 0.5
-                doc = f"{r.get('instruction') or ''} {str(r.get('events_json') or '')[:2000]}"
-                relevance = _overlap(q_tokens, doc)
-                created = r.get("created_at")
-                age_days = 0.0
-                if isinstance(created, datetime):
-                    age_days = max(0.0, (now - created).total_seconds() / 86400.0)
-                recency = math.exp(-age_days / 30.0)
-                score = 0.55 * help_score + 0.25 * relevance + 0.20 * recency
-                scored.append((score, eid, r))
+                vals = compute_experience_value(r, usage_map.get(eid, []), q_tokens, now)
+                scored.append((vals["value"], eid, r))
             scored.sort(key=lambda x: (-x[0], -x[1]))
-            for _, eid, row in scored[:per_category]:
+            quota = quotas.get(cat, 3)
+            limit = quota if per_category is None else min(quota, max(1, int(per_category)))
+            for _, eid, row in scored[:limit]:
                 if eid in selected_ids:
                     continue
                 remaining = max_chars - total_chars
@@ -650,12 +806,43 @@ def append_experience_context(
     agent_obj: Any,
     task: Any,
     *,
-    per_category: int = 2,
+    per_category: Optional[int] = None,
     max_chars: int = 1500,
     mysql_config: Optional[Dict[str, Any]] = None,
 ) -> List[int]:
     """任务创建时：检索经验并注入 task.isolated_memory（插在最后一条 user 消息前）。"""
     agent_name = getattr(agent_obj, "name")
+    mem = getattr(task, "isolated_memory", None)
+    if mem is None:
+        task.isolated_memory = mem = []
+    # Engineer 在修复中给出的任务级 RAG 重规划覆盖（不修改目标 Agent 的经验内容）
+    replan = getattr(task, "rag_replan", None)
+    if isinstance(replan, dict) and str(replan.get("text") or "").strip():
+        text_override = str(replan.get("text") or "")
+        idx = max(0, len(mem) - 1)
+        mem.insert(idx, {"role": "system", "content": text_override})
+        task.injected_experience_ids = list(replan.get("experience_ids") or [])
+        task.injected_experience_source = "engineer_replan"
+        return list(task.injected_experience_ids)
+    # Conductor 多类别任务：优先任务链经验，找不到同序列链再回退分类 RAG
+    if agent_name == "conductor":
+        try:
+            from shared.evolution import task_chains
+            from .store import match_categories
+            matched = match_categories(agent_name, getattr(task, "instruction", ""), mysql_config=mysql_config)
+            if len(matched) >= 2:
+                chain_text, chain_ids = task_chains.retrieve_task_chain_context(
+                    agent_name, getattr(task, "instruction", ""), matched,
+                    getattr(task, "task_id", ""), mysql_config=mysql_config,
+                )
+                if chain_text and chain_ids:
+                    idx = max(0, len(mem) - 1)
+                    mem.insert(idx, {"role": "system", "content": chain_text})
+                    task.injected_task_chain_ids = list(chain_ids)
+                    task.injected_experience_ids = []
+                    return []
+        except Exception:
+            pass
     text, ids = retrieve_experience_context(
         agent_name,
         getattr(task, "instruction", ""),
@@ -665,9 +852,6 @@ def append_experience_context(
         mysql_config=mysql_config,
     )
     if text:
-        mem = getattr(task, "isolated_memory", None)
-        if mem is None:
-            task.isolated_memory = mem = []
         idx = max(0, len(mem) - 1)
         mem.insert(idx, {"role": "system", "content": text})
     task.injected_experience_ids = list(ids)
@@ -687,6 +871,23 @@ def finalize_task_experience(
     setattr(task, flag, True)
     agent_name = getattr(agent_obj, "name")
     finalize_injection_outcomes(agent_name, getattr(task, "task_id", ""), bool(success), mysql_config=mysql_config)
+    if agent_name == "conductor":
+        try:
+            from shared.evolution import task_chains
+            task_chains.finalize_task_chain_usage(agent_name, getattr(task, "task_id", ""), bool(success), mysql_config=mysql_config)
+            task_chains.build_task_chain(task, bool(success), mysql_config=mysql_config)
+        except Exception:
+            pass
+    try:
+        from shared.evolution import guards
+        guards.record_task_outcome(agent_name, getattr(task, "task_id", ""), bool(success), mysql_config=mysql_config)
+    except Exception:
+        pass
+    try:
+        from shared.judge import metrics
+        metrics.persist_task_metrics(task, agent_name=agent_name, status="success" if success else "failed", mysql_config=mysql_config)
+    except Exception:
+        pass
     return record_task_experience(agent_name, task, bool(success), mysql_config=mysql_config)
 
 

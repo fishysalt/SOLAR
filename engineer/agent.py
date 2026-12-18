@@ -319,7 +319,7 @@ class EngineerAgent:
             if task is not None:
                 try:
                     from shared.judge.metrics import accumulate_usage
-                    accumulate_usage(task, resp)
+                    accumulate_usage(task, resp, agent_name="engineer", model=self.model)
                 except Exception:
                     pass
             return resp.choices[0].message.content or ""
@@ -327,7 +327,7 @@ class EngineerAgent:
         return await loop.run_in_executor(None, _sync)
 
     async def _heal_llm_json(self, system_prompt: str, user_prompt: str) -> Optional[Dict[str, Any]]:
-        raw = await self._call_llm_text(system_prompt, user_prompt)
+        raw = await self._call_llm_text(system_prompt, user_prompt, task=getattr(self, "_current_heal_task", None))
         return self._parse_json_obj(raw)
 
     def _parse_json_obj(self, content: str) -> Optional[Dict[str, Any]]:
@@ -400,6 +400,13 @@ class EngineerAgent:
             "任务结束用 reply 或 fail。不要修改其他子 Agent 的经验库；Engineer 自身错误不递归自愈。"
             + heal_guide
         )
+        try:
+            from shared.evolution import guards
+            guard_hint = guards.collect_prompt_guard_hint(self.name, task)
+            if guard_hint:
+                system_prompt = system_prompt + "\n\n" + guard_hint
+        except Exception:
+            pass
         user_prompt = (
             f"{memory_text}\n\n{states_desc}\n\n【可用工具】\n{tools_summary}\n\n"
             "请选择下一步状态并只返回 JSON。"
@@ -435,12 +442,33 @@ class EngineerAgent:
             pass
         task.state_path.append(state_id)
         try:
+            from shared.evolution import state_stats
+            state_stats.record_state_selected(self.name, state_id)
+            from shared.judge import metrics as _metrics
+            _metrics.record_state_task_metric(task, state_id)
+        except Exception:
+            pass
+        try:
             result = await state_info.handler(self, task, data or {})
+            try:
+                from shared.evolution import state_stats
+                failed = isinstance(result, dict) and (
+                    str(result.get("status") or "") in ("failed", "error", "cancelled")
+                    or bool(result.get("terminal_failed"))
+                )
+                state_stats.record_state_outcome(self.name, state_id, not failed)
+            except Exception:
+                pass
             if state_info.is_final and result is not None:
                 return result
             return result
         except Exception as e:
             log(self.name, "ERROR", f"状态执行异常 {state_id}: {e}", error=True)
+            try:
+                from shared.evolution import state_stats
+                state_stats.record_state_outcome(self.name, state_id, False)
+            except Exception:
+                pass
             fail_state = self.states.get_state("fail")
             if fail_state:
                 return await fail_state.handler(self, task, {"error": f"状态执行失败: {str(e)}"})
@@ -477,6 +505,11 @@ class EngineerAgent:
                 log(self.name, "INFO", f"📋 选择状态: {state_id}")
                 self._emit_process(f"📋 选择: {state_id}", "📋")
                 result = await self._execute_state(task, state_id, data)
+                try:
+                    from shared.judge import metrics as _metrics
+                    _metrics.persist_task_metrics(task, "engineer", status="running")
+                except Exception:
+                    pass
                 if result is not None:
                     try:
                         recovery.finish_task_checkpoint("engineer", task)
@@ -513,9 +546,15 @@ class EngineerAgent:
                 self._persist_task(task, True)
                 try:
                     from shared.selfheal import states as heal_states
-                    return heal_states._final_result_success(
+                    res = heal_states._final_result_success(
                         self, task, {"status": "success", "message": task.final_result}, "engineer_reply",
                     )
+                    try:
+                        from shared.judge import metrics
+                        metrics.finalize_task_metrics(task, "engineer", res)
+                    except Exception:
+                        pass
+                    return res
                 except Exception as e:
                     return {"status": "failed", "error": f"修复结果整理异常: {e}", "task_id": task.task_id}
             task.error = error or task.error or "任务失败"
@@ -523,9 +562,15 @@ class EngineerAgent:
             self._persist_task(task, False)
             try:
                 from shared.selfheal import states as heal_states
-                return heal_states._final_result_failed(
+                res = heal_states._final_result_failed(
                     self, task, task.error, (task.heal_context or {}).get("error_type"),
                 )
+                try:
+                    from shared.judge import metrics
+                    metrics.finalize_task_metrics(task, "engineer", res)
+                except Exception:
+                    pass
+                return res
             except Exception:
                 return {"status": "failed", "error": task.error, "task_id": (task.heal_context or {}).get("task_id", task.task_id), "terminal_failed": True}
         if success:
@@ -559,6 +604,11 @@ class EngineerAgent:
                 spawn_task_scoring("engineer", task, res)
         except Exception:
             pass
+        try:
+            from shared.judge import metrics
+            metrics.finalize_task_metrics(task, "engineer", res)
+        except Exception:
+            pass
         return res
 
     def _build_heal_task_memory(self, task: Task, user_id: str, instruction: str, heal_context: Dict[str, Any]) -> None:
@@ -590,11 +640,13 @@ class EngineerAgent:
     def _create_task_with_id(
         self, task_id: str, user_id: str, instruction: str,
         *, attempt_no: int = 1, heal_context: Optional[Dict[str, Any]] = None, skip_heal: bool = False,
+        rag_replan: Optional[Dict[str, Any]] = None,
     ) -> Task:
         task = Task(task_id=task_id, user_id=user_id, instruction=instruction)
         task.attempt_no = int(attempt_no or 1)
         task.skip_heal = bool(skip_heal)
         task.heal_context = heal_context
+        task.rag_replan = rag_replan if isinstance(rag_replan, dict) else None
         try:
             if heal_context is not None:
                 self._build_heal_task_memory(task, user_id, instruction, heal_context)
@@ -641,6 +693,7 @@ class EngineerAgent:
         skip_heal: bool = False,
         async_mode: bool = False,
         parent_task_id: str = "",
+        rag_replan: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if not task_id:
             task_id = self._generate_task_id()
@@ -653,7 +706,7 @@ class EngineerAgent:
         local_files = self._process_input_files(input_files or [])
         task = self._create_task_with_id(
             task_id, user_id, instruction, attempt_no=attempt_no,
-            heal_context=None, skip_heal=skip_heal,
+            heal_context=None, skip_heal=skip_heal, rag_replan=rag_replan,
         )
         task.subtask_id = subtask_id
         task.callback_url = callback_url
@@ -750,10 +803,47 @@ class EngineerAgent:
             task_id, ctx.get("user_id") or "default", instruction,
             attempt_no=attempt_no, heal_context=ctx, skip_heal=True,
         )
+        # 统一防线：Engineer 入口拦截/确定性自动处理（每个任务最多命中一次）
+        try:
+            from shared.evolution import guards
+            guard_rule = guards.check_engineer_intake_guard(task, ctx, cls)
+            if guard_rule:
+                ga = guard_rule.get("action") or {}
+                gat = str(guard_rule.get("action_type") or ga.get("type") or "")
+                ctx["guard"] = {
+                    "guard_id": int(guard_rule.get("id") or 0),
+                    "action_type": gat,
+                    "hint": ga.get("hint") or "",
+                }
+                if ga.get("forced_state") or gat == "engineer_auto_state":
+                    gstate = ga.get("forced_state")
+                    if gstate:
+                        forced_state = str(gstate)
+                        gcls = ga.get("classification") if isinstance(ga.get("classification"), dict) else {}
+                        gcls.setdefault("matched", True)
+                        gcls.setdefault("error_type", ctx.get("error_type") or ERROR_UNKNOWN)
+                        gcls.setdefault("source", "guard")
+                        ctx["classification"] = gcls
+                        ctx["error_type"] = gcls.get("error_type") or ctx.get("error_type")
+                        task._forced_state = forced_state
+                        task._forced_data = {"classification": gcls, "guard": ctx["guard"]}
+                elif ga.get("hint"):
+                    try:
+                        task.isolated_memory.append({
+                            "role": "system",
+                            "content": "【Engineer入口前置防线提示】" + str(ga.get("hint")),
+                        })
+                    except Exception:
+                        pass
+        except Exception:
+            pass
         if forced_state:
             task._forced_state = forced_state
-            task._forced_data = {"classification": cls}
+            fdata = dict(getattr(task, "_forced_data", None) or {})
+            fdata.setdefault("classification", cls)
+            task._forced_data = fdata
         try:
+            self._current_heal_task = task
             try:
                 recovery.save_task_checkpoint("engineer", task)
             except Exception:
@@ -764,6 +854,8 @@ class EngineerAgent:
             log(self.name, "ERROR", f"Engineer 自愈执行异常: {e}", error=True)
             self._record_task_error(task, "engineer_heal_exception", str(e))
             result = heal_states._final_result_failed(self, task, f"Engineer 自身执行异常: {e}", ctx.get("error_type") or ERROR_UNKNOWN)
+        finally:
+            self._current_heal_task = None
         if not isinstance(result, dict):
             result = heal_states._final_result_failed(self, task, "Engineer 未返回有效结果", ctx.get("error_type") or ERROR_UNKNOWN)
         if result.get("status") != "success" and not result.get("terminal_failed"):
@@ -818,6 +910,8 @@ class EngineerAgent:
                 task.skip_heal = bool(extra.get("skip_heal", False)) if isinstance(extra, dict) else False
                 task.async_mode = bool(extra.get("async_mode", False)) if isinstance(extra, dict) else False
                 task.parent_task_id = extra.get("parent_task_id", "") if isinstance(extra, dict) else ""
+                if isinstance(extra, dict) and isinstance(extra.get("rag_replan"), dict):
+                    task.rag_replan = extra.get("rag_replan")
                 with self._task_lock:
                     self._tasks[task_id] = task
                 asyncio.create_task(self._resume_one(task_id))

@@ -315,9 +315,14 @@ class CreatorAgent:
         log(self.name, "INFO", f"📋 任务创建: {task_id} (记忆: {len(task.isolated_memory)} 条)")
         return task
 
-    def _create_task_with_id(self, task_id: str, user_id: str, instruction: str) -> Task:
+    def _create_task_with_id(
+        self, task_id: str, user_id: str, instruction: str,
+        rag_replan: Optional[Dict[str, Any]] = None, parent_task_id: str = "",
+    ) -> Task:
         """使用指定task_id创建任务（供handle_task调用）"""
         task = Task(task_id, user_id, instruction)
+        task.parent_task_id = parent_task_id or ""
+        task.rag_replan = rag_replan if isinstance(rag_replan, dict) else None
         # 自进化：每次任务开始前刷新本 Agent 工具（刚生成的工具可立即被使用）
         try:
             self.tools.reload_agent_tools(self.name)
@@ -601,6 +606,7 @@ class CreatorAgent:
         repair_id: str = "",
         async_mode: bool = False,
         parent_task_id: str = "",
+        rag_replan: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if not task_id:
             task_id = self._generate_task_id()
@@ -619,7 +625,7 @@ class CreatorAgent:
         before_files = set(self._list_output_files())
         local_files = self._process_input_files(input_files or [])
 
-        task = self._create_task_with_id(task_id, user_id, instruction)
+        task = self._create_task_with_id(task_id, user_id, instruction, rag_replan=rag_replan, parent_task_id=parent_task_id)
         task.subtask_id = subtask_id
         task.callback_url = callback_url
         task.skip_heal = bool(skip_heal)
@@ -814,6 +820,8 @@ class CreatorAgent:
                 task.skip_heal = bool(extra.get("skip_heal", False)) if isinstance(extra, dict) else False
                 task.async_mode = bool(extra.get("async_mode", False)) if isinstance(extra, dict) else False
                 task.parent_task_id = extra.get("parent_task_id", "") if isinstance(extra, dict) else ""
+                if isinstance(extra, dict) and isinstance(extra.get("rag_replan"), dict):
+                    task.rag_replan = extra.get("rag_replan")
                 task.subtask_id = row.get("subtask_id") or ""
                 task.callback_url = row.get("callback_url") or None
                 with self._task_lock:
@@ -880,6 +888,14 @@ class CreatorAgent:
 - 只返回JSON，不要附加其他文字。"""
 
         try:
+            from shared.evolution import guards
+            guard_hint = guards.collect_prompt_guard_hint(self.name, task)
+            if guard_hint:
+                system_prompt = system_prompt + "\n\n" + guard_hint
+        except Exception:
+            pass
+
+        try:
             def _sync_call():
                 return self.client.chat.completions.create(
                     model=self.model,
@@ -897,7 +913,7 @@ class CreatorAgent:
 
             try:
                 from shared.judge.metrics import accumulate_usage
-                accumulate_usage(task, response)
+                accumulate_usage(task, response, agent_name=self.name, model=self.model)
             except Exception:
                 pass
             
@@ -976,12 +992,33 @@ class CreatorAgent:
 
         task.state_path.append(state_id)
         try:
+            from shared.evolution import state_stats
+            state_stats.record_state_selected(self.name, state_id)
+            from shared.judge import metrics as _metrics
+            _metrics.record_state_task_metric(task, state_id)
+        except Exception:
+            pass
+        try:
             result = await state_info.handler(self, task, data)
+            try:
+                from shared.evolution import state_stats
+                failed = isinstance(result, dict) and (
+                    str(result.get("status") or "") in ("failed", "error", "cancelled")
+                    or bool(result.get("terminal_failed"))
+                )
+                state_stats.record_state_outcome(self.name, state_id, not failed)
+            except Exception:
+                pass
             if state_info.is_final and result is not None:
                 return result
             return result
         except Exception as e:
             log(self.name, "ERROR", f"状态执行异常 {state_id}: {e}", error=True)
+            try:
+                from shared.evolution import state_stats
+                state_stats.record_state_outcome(self.name, state_id, False)
+            except Exception:
+                pass
             fail_state = self.states.get_state("fail")
             if fail_state:
                 return await fail_state.handler(self, task, {"error": f"状态执行失败: {str(e)}"})

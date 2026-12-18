@@ -33,6 +33,14 @@ async def _llm_json(agent, system_prompt: str, user_prompt: str) -> Dict[str, An
 async def handle_collect(agent, task, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     trigger = getattr(task, "trigger", {}) or {}
     ctx = inspection.collect_eval_context(trigger)
+    try:
+        from shared.evolution import guards, state_stats
+        ctx["guard_proposals"] = guards.prepare_guard_review(eval_no=getattr(task, "eval_no", 0))
+        ctx["state_stats"] = state_stats.get_state_stats(limit=40)
+        ctx["repair_stats"] = state_stats.get_repair_stats()
+    except Exception as e:
+        ctx.setdefault("guard_proposals", [])
+        print(f"[judge] 进化统计/防线评审准备失败: {e}")
     task.eval_context = ctx
     try:
         store.update_evaluation(
@@ -42,6 +50,9 @@ async def handle_collect(agent, task, data: Dict[str, Any]) -> Optional[Dict[str
                 "score_overview": ctx.get("score_overview", {}),
                 "efficiency_overview": ctx.get("efficiency_overview", {}),
                 "scoring_errors": ctx.get("scoring_errors", []),
+                "state_stats": ctx.get("state_stats", []),
+                "repair_stats": ctx.get("repair_stats", []),
+                "guard_proposals": ctx.get("guard_proposals", []),
             },
         )
     except Exception:
@@ -60,7 +71,18 @@ async def handle_assess(agent, task, data: Dict[str, Any]) -> Optional[Dict[str,
         "scoring_errors": ctx.get("scoring_errors"),
         "window": ctx.get("window"),
         "engineer_errors": ctx.get("engineer_errors"),
+        "guard_proposals": ctx.get("guard_proposals") or [],
+        "state_stats": ctx.get("state_stats") or [],
+        "repair_stats": ctx.get("repair_stats") or [],
     }
+    proposals = ctx.get("guard_proposals") or []
+    guard_note = ""
+    if proposals:
+        guard_note = (
+            "\n当前存在非当勤防线分数超过现任/空缺槽位的门控提案（guard_proposals）："
+            "只有这些提案才允许在 decide 中返回 guard_replace（decision=replace/keep），"
+            "需结合近期任务判断是否值得更换；没有提案时不要提出防线动作。"
+        )
     system = _persona(agent) + (
         "\n你是评估者，需要先基于评分趋势、效率指标、错误自愈情况及历史评估做初判，"
         "决定下一步要深入检查哪些对象；不要一次性读取全部记忆。只返回严格 JSON："
@@ -68,7 +90,7 @@ async def handle_assess(agent, task, data: Dict[str, Any]) -> Optional[Dict[str,
         '"inspected_targets":["scores","efficiency","engineer_errors","mcp","tools","states","architecture","memory"],'
         '"need_change":true/false}。inspected_targets 只能从列表中选择 1~4 个；'
         "若涉及子 Agent RAG 冗余/效率问题可加入 memory；若涉及工具选择/描述可加入 tools/mcp。"
-    )
+    ) + guard_note
     user = json.dumps(compact, ensure_ascii=False, default=str)[:18000]
     result = await _llm_json(agent, system, user)
     targets = result.get("inspected_targets")
@@ -112,7 +134,20 @@ async def handle_decide(agent, task, data: Dict[str, Any]) -> Optional[Dict[str,
         "inspected": ctx.get("inspected"),
         "score_overview": ctx.get("score_overview"),
         "efficiency_overview": ctx.get("efficiency_overview"),
+        "guard_proposals": ctx.get("guard_proposals") or [],
+        "state_stats": ctx.get("state_stats") or [],
+        "repair_stats": ctx.get("repair_stats") or [],
     }
+    proposals = ctx.get("guard_proposals") or []
+    guard_note = ""
+    if proposals:
+        guard_note = (
+            "\n8) guard_replace/guard_keep: 仅当 guard_proposals 非空且候选分数超过现任时，"
+            "综合分析该 Agent/状态近期任务后决定是否更换防线。格式 "
+            '{"action":"guard_replace","proposal_id":"...","candidate_id":123,"incumbent_id":45,'
+            '"decision":"replace|keep|retire","reason":"..."}。'
+            "若判断不应更换请用 decision=keep。"
+        )
     system = _persona(agent) + (
         "\n根据已检查的证据判断是否需要优化，并给出最小、可验证、可回滚的动作列表。"
         "只返回严格 JSON：{\"findings\":[\"最终发现\"],\"report_summary\":\"给用户的摘要，不要加口癖\","
@@ -130,19 +165,27 @@ async def handle_decide(agent, task, data: Dict[str, Any]) -> Optional[Dict[str,
         "5) code_patch: {\"action\":\"code_patch\",\"edits\":[{\"path\":\"...\",\"old_text\":\"...\",\"new_text\":\"...\"}],"
         "\"test_command\":[\"python\",\"-m\",\"unittest\",\"discover\",\"-s\",\"tests\",\"-p\",\"test_*.py\"]|null}\n"
         "6) state_meta_patch: {\"action\":\"state_meta_patch\",\"agent_name\":\"...\",\"state_id\":\"...\",\"description\":\"...\"}\n"
+        "7) rag_maintenance: {\"action\":\"rag_maintenance\",\"agent\":\"creator\",\"category\":\"video_generate\"}"
+        "（可选；20 任务巡检会自动执行 RAG 治理）\n"
+        + guard_note +
         "最多 5 个动作；不要修改其他 Agent 的经验之外的无关内容；不需要改动时 actions 为空。"
     )
     user = json.dumps(compact, ensure_ascii=False, default=str)[:20000]
     result = await _llm_json(agent, system, user)
     actions = result.get("actions") if isinstance(result.get("actions"), list) else []
     actions = actions[:5]
-    allowed = {"rag_compress", "tool_meta_patch", "generate_local_tool", "reuse_existing_tool", "code_patch", "state_meta_patch"}
+    allowed = {"rag_compress", "tool_meta_patch", "generate_local_tool", "reuse_existing_tool",
+               "code_patch", "state_meta_patch", "rag_maintenance", "guard_replace", "guard_keep"}
     clean_actions = []
     for a in actions:
         if not isinstance(a, dict):
             continue
         t = a.get("action") or a.get("type")
         if t in allowed:
+            if t == "guard_replace":
+                valid_p = {p.get("proposal_id") for p in proposals} | {p.get("candidate_id") for p in proposals}
+                if a.get("proposal_id") not in valid_p and a.get("candidate_id") not in valid_p:
+                    continue
             clean_actions.append(a)
     findings = result.get("findings") if isinstance(result.get("findings"), list) else (ctx.get("assessment") or {}).get("findings", [])
     summary = str(result.get("report_summary") or result.get("diagnosis") or "").strip()
@@ -174,6 +217,17 @@ async def handle_apply(agent, task, data: Dict[str, Any]) -> Optional[Dict[str, 
             res = {"ok": False, "action_type": action.get("action") if isinstance(action, dict) else "unknown",
                    "error": f"{type(e).__name__}: {e}"}
         results.append(res)
+    # 每 20 个 Conductor 主任务巡检：自动执行 RAG 合并/吸收权重/usage_hint/冷处理/配额维护
+    try:
+        trigger = getattr(task, "trigger", {}) or {}
+        if trigger.get("trigger_type") == "auto_inspection":
+            from shared.evolution import rag_lifecycle
+            maint = rag_lifecycle.maintain_all_rag(eval_no=task.eval_no)
+            for m in maint:
+                if m.get("changed"):
+                    results.append(m)
+    except Exception as e:
+        results.append({"ok": False, "action_type": "rag_maintenance", "error": str(e)})
     ctx["action_results"] = results
     try:
         store.update_evaluation(task.eval_no, actions={"requested": actions, "results": results})
@@ -207,6 +261,7 @@ async def handle_record(agent, task, data: Dict[str, Any]) -> Optional[Dict[str,
     elif not results:
         summary += " 本次未执行系统修改。"
     report_text = enforce_de_style(summary)
+    judge_usage = getattr(task, "llm_usage", None) or {}
     try:
         store.update_evaluation(
             task.eval_no,
@@ -217,9 +272,42 @@ async def handle_record(agent, task, data: Dict[str, Any]) -> Optional[Dict[str,
             optimization_summary="；".join(opt_parts) or "无优化动作",
             report_text=report_text,
             status="completed",
+            metrics={
+                "score_overview": ctx.get("score_overview", {}),
+                "efficiency_overview": ctx.get("efficiency_overview", {}),
+                "scoring_errors": ctx.get("scoring_errors", []),
+                "state_stats": ctx.get("state_stats", []),
+                "repair_stats": ctx.get("repair_stats", []),
+                "judge_llm_usage": judge_usage,
+            },
         )
     except Exception as e:
         print(f"[judge] 写入评估记录失败: {e}")
+    # Judge 自身 LLM 指标也按任务 ID 落库，便于后续分析与展示
+    try:
+        started = getattr(task, "started_at", None)
+        duration_ms = 0
+        if hasattr(started, "total_seconds"):
+            pass
+        from datetime import datetime as _dt
+        if isinstance(started, _dt):
+            duration_ms = max(0, int((_dt.now() - started).total_seconds() * 1000))
+        store.upsert_task_metrics("judge", f"judge_eval_{task.eval_no}", "", {
+            "input_tokens": int(judge_usage.get("input_tokens", 0) or 0),
+            "output_tokens": int(judge_usage.get("output_tokens", 0) or 0),
+            "total_tokens": int(judge_usage.get("input_tokens", 0) or 0) + int(judge_usage.get("output_tokens", 0) or 0),
+            "duration_ms": duration_ms,
+            "iteration_count": 7,
+            "tool_calls": len(results),
+            "error_count": sum(1 for r in results if isinstance(r, dict) and not r.get("ok")),
+            "llm_calls": int(judge_usage.get("llm_calls", 0) or 0),
+            "state_calls": 7,
+            "repair_count": 0,
+            "model": str(judge_usage.get("model", "") or ""),
+            "status": "completed",
+        })
+    except Exception:
+        pass
     try:
         triggers.finish_agent_eval_health(task.trigger, task.eval_no)
     except Exception:

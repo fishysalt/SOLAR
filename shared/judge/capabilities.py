@@ -330,6 +330,21 @@ def apply_judge_action(
         return {"ok": bool(applied.get("ok")), "action_type": atype, "target_key": target_key,
                 "verification": verification, "optimization_id": opt_id,
                 "restart": restart_info, "error": applied.get("error")}
+    if atype in ("guard_replace", "guard_keep"):
+        from shared.evolution import guards
+        res = guards.apply_judge_guard_decision(action, eval_no=eval_no, mysql_config=mysql_config)
+        return res
+    if atype == "rag_maintenance":
+        from shared.evolution import rag_lifecycle
+        agent = action.get("agent") or action.get("agent_name")
+        category = action.get("category")
+        if agent and category:
+            res = rag_lifecycle.maintain_rag_category(agent, category, eval_no=eval_no, mysql_config=mysql_config)
+        else:
+            agents = [agent] if agent else None
+            res = {"ok": True, "action_type": "rag_maintenance", "results": rag_lifecycle.maintain_all_rag(agents=agents, eval_no=eval_no, mysql_config=mysql_config)}
+        res.setdefault("action_type", "rag_maintenance")
+        return res
     return {"ok": False, "action_type": atype, "error": f"不支持的优化动作: {atype}"}
 
 
@@ -379,4 +394,7 @@ def rollback_optimization(opt_id: int, mysql_config=None) -> Dict[str, Any]:
             conn.close()
         store.mark_optimization_rolled_back(opt_id, mysql_config=mysql_config)
         return {"ok": True, "action_type": atype}
+    if atype == "rag_maintenance":
+        from shared.evolution import rag_lifecycle
+        return rag_lifecycle.rollback_rag_maintenance(opt_id, mysql_config=mysql_config)
     return {"ok": False, "error": f"该动作不支持自动回滚: {atype}"}

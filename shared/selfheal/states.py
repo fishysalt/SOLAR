@@ -224,6 +224,8 @@ async def _retry_and_handle(
         "attempt_no": new_attempt,
         "repair_id": repair_id,
     }
+    if isinstance(ctx.get("rag_replan"), dict) and ctx["rag_replan"].get("text"):
+        payload["rag_replan"] = ctx["rag_replan"]
     # 保留输入文件信息（如果原始上下文有）
     if ctx.get("input_files"):
         payload["input_files"] = ctx["input_files"]
@@ -234,6 +236,11 @@ async def _retry_and_handle(
     error_text = "" if success else str(result.get("error") or result.get("message") or "重试失败")
     ctx["last_result"] = result
     if success:
+        try:
+            from shared.evolution import state_stats
+            state_stats.record_engineer_repair_mode(action_type, True)
+        except Exception:
+            pass
         try:
             if attempt_id:
                 store.finish_attempt(
@@ -254,6 +261,11 @@ async def _retry_and_handle(
         return _final_result_success(agent, task, result, action_type)
 
     # 重试失败：记录并更新错误链
+    try:
+        from shared.evolution import state_stats
+        state_stats.record_engineer_repair_mode(action_type, False)
+    except Exception:
+        pass
     try:
         if attempt_id:
             store.finish_attempt(
@@ -486,14 +498,27 @@ async def _usage_plan(agent, ctx: Dict[str, Any], data: Dict[str, Any]) -> Optio
         data = data["plan"]
     revised = data.get("revised_instruction")
     patch = data.get("tool_patch") or data.get("tool_meta_patch")
-    if revised or patch:
-        return {"revised_instruction": revised, "tool_patch": patch}
+    rag_replan = data.get("rag_replan")
+    if revised or patch or rag_replan:
+        return {"revised_instruction": revised, "tool_patch": patch, "rag_replan": rag_replan}
+    source = ctx.get("source_agent", "")
+    candidates = []
+    try:
+        from shared.evolution import rag_lifecycle
+        candidates = rag_lifecycle.list_rag_candidates(
+            source, instruction=str(ctx.get("instruction") or ""), limit=12,
+        )
+    except Exception:
+        candidates = []
     system = (
         "你是 Engineer，正在处理“用法错误”（参数错/选错工具/任务编排错）。请结合失败子任务指令、"
-        "工具调用输入输出、注入过的参考经验和错误信息，给出最小修正方案。不要修改其他子 Agent 的经验库。"
+        "工具调用输入输出、注入过的参考经验和错误信息，给出最小修正方案。不要修改其他子 Agent 的经验库；"
+        "但如果失败与参考经验不匹配/提示组织不佳相关，可以输出 rag_replan 重新选择目标 Agent 相关的经验辅助"
+        "（selected_experience_ids 只能从 rag_candidates 中选择，guidance 可选）。"
         "只返回严格 JSON："
         '{"diagnosis":"...","revised_instruction":"修正后的完整子任务指令（可省略）",'
-        '"tool_patch":{"tool_name":"...","description":"可选","parameters":{...可选}}|null}'
+        '"tool_patch":{"tool_name":"...","description":"可选","parameters":{...可选}}|null,'
+        '"rag_replan":{"selected_experience_ids":[1,2],"guidance":"如何组织这些经验的简要提示"}|null}'
     )
     user = json.dumps({
         "source_agent": ctx.get("source_agent"),
@@ -503,12 +528,17 @@ async def _usage_plan(agent, ctx: Dict[str, Any], data: Dict[str, Any]) -> Optio
         "tool_events": (ctx.get("context") or {}).get("tool_events"),
         "reference_experience": (ctx.get("context") or {}).get("reference_experience"),
         "error_history": ctx.get("error_history"),
-    }, ensure_ascii=False, default=str)[:9000]
+        "rag_candidates": candidates,
+    }, ensure_ascii=False, default=str)[:12000]
     obj = await _heal_llm_json(agent, system, user)
     if not isinstance(obj, dict):
         return None
-    if obj.get("revised_instruction") or obj.get("tool_patch"):
-        return {"revised_instruction": obj.get("revised_instruction"), "tool_patch": obj.get("tool_patch")}
+    if obj.get("revised_instruction") or obj.get("tool_patch") or obj.get("rag_replan"):
+        return {
+            "revised_instruction": obj.get("revised_instruction"),
+            "tool_patch": obj.get("tool_patch"),
+            "rag_replan": obj.get("rag_replan"),
+        }
     return None
 
 
@@ -520,6 +550,46 @@ async def handle_heal_usage(agent, task, data: Dict[str, Any]) -> Optional[Dict[
     if not plan:
         return _final_result_failed(agent, task, "用法错误未能生成有效修正方案", ERROR_USAGE)
     verification: Dict[str, Any] = {}
+    rag_replan = plan.get("rag_replan")
+    if isinstance(rag_replan, dict):
+        ids = rag_replan.get("selected_experience_ids") or rag_replan.get("experience_ids") or rag_replan.get("ids") or []
+        if not isinstance(ids, list):
+            ids = []
+        clean_ids = []
+        for x in ids:
+            try:
+                clean_ids.append(int(x))
+            except Exception:
+                continue
+        if clean_ids:
+            try:
+                from shared.evolution import rag_lifecycle
+                built = rag_lifecycle.build_replan_context(
+                    source, clean_ids, str(rag_replan.get("guidance") or ""),
+                )
+            except Exception as e:
+                built = {"ok": False, "error": str(e)}
+            if not built.get("ok"):
+                return _final_result_failed(
+                    agent, task, f"RAG 重规划辅助验证未通过: {built.get('error')}", ERROR_USAGE,
+                )
+            try:
+                rag_lifecycle.record_engineer_replan_usage(
+                    source, built["experience_ids"], str(ctx.get("task_id") or getattr(task, "task_id", "")),
+                )
+            except Exception:
+                pass
+            ctx["rag_replan"] = {
+                "agent": source,
+                "experience_ids": built["experience_ids"],
+                "guidance": built.get("guidance", ""),
+                "text": built["text"],
+            }
+            verification["rag_replan"] = {
+                "ok": True, "experience_ids": built["experience_ids"],
+                "guidance": built.get("guidance", ""),
+            }
+            plan["rag_replan"] = ctx["rag_replan"]
     patch = plan.get("tool_patch")
     if isinstance(patch, dict) and patch.get("tool_name"):
         tool_name = str(patch.get("tool_name"))
@@ -538,10 +608,11 @@ async def handle_heal_usage(agent, task, data: Dict[str, Any]) -> Optional[Dict[
             )
     ctx["verification"] = verification
     revised = plan.get("revised_instruction") or ctx.get("instruction", getattr(task, "instruction", ""))
+    action_type = "rag_replan" if (ctx.get("rag_replan") and not (isinstance(patch, dict) and patch.get("tool_name"))) else "usage_replan"
     return await _retry_and_handle(
         agent, task, str(revised),
-        action_type="usage_replan",
-        action_detail={"plan": plan},
+        action_type=action_type,
+        action_detail={"plan": plan, "rag_replan": ctx.get("rag_replan")},
         verification=verification,
     )
 
