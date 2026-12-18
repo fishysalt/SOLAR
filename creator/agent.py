@@ -882,67 +882,84 @@ class CreatorAgent:
         except Exception:
             pass
 
-        try:
+        from shared.llm_json import call_json_with_retries, clip_text
+
+        async def call_fn(sys_p: str, usr_p: str, tokens: int):
             def _sync_call():
                 return self.client.chat.completions.create(
                     model=self.model,
                     messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt}
+                        {"role": "system", "content": sys_p},
+                        {"role": "user", "content": usr_p}
                     ],
                     temperature=0.3,
-                    max_tokens=2500
+                    max_tokens=tokens
                 )
-            
             with concurrent.futures.ThreadPoolExecutor() as executor:
                 loop = asyncio.get_event_loop()
                 response = await loop.run_in_executor(executor, _sync_call)
-
             try:
                 from shared.judge.metrics import accumulate_usage
                 accumulate_usage(task, response, agent_name=self.name, model=self.model)
             except Exception:
                 pass
-            
-            message = response.choices[0].message
-            content = message.content
-            if not content:
-                log(self.name, "WARNING", f"LLM 返回空内容，响应对象: {message}")
-                # 可以返回一个默认的 fail 状态，避免任务卡死
-                return {"state": "fail", "data": {"error": "LLM 返回空响应，请重试"}}
-            log(self.name, "INFO", f"LLM 原始响应: {content[:2000]}...")
-            return self._parse_json(content)
-            
+            choice = response.choices[0]
+            message = choice.message
+            return {
+                "content": message.content or "",
+                "reasoning": getattr(message, "reasoning_content", "") or "",
+                "finish_reason": getattr(choice, "finish_reason", "") or "",
+                "tool_calls": getattr(message, "tool_calls", None),
+            }
+
+        def compact_builder():
+            recent = task.isolated_memory[-5:]
+            mem_lines = ["【最近上下文（精简）】"]
+            for item in recent:
+                mem_lines.append(f"[{item.get('role', 'unknown')}] {clip_text(item.get('content', ''), 2500)}")
+            compact_tools = "\n".join(
+                [line[:220] for line in str(tools_summary).splitlines()[:80]]
+            )[:7000]
+            sys_c = (
+                "你是任务执行专家，负责决定任务的下一个状态。"
+                "必须只返回严格 JSON：{\"state\":\"状态ID\",\"reasoning\":\"理由\",\"data\":{...}}。"
+                "工具调用 state=call_tool, data={\"tool_name\":\"...\",\"args\":{...}}；只返回JSON。"
+            )
+            usr_c = (
+                "\n".join(mem_lines)
+                + f"\n\n{states_desc}\n\n【可用工具（精简）】\n{compact_tools}\n\n"
+                "请直接输出最终 JSON，不要输出思考过程或 markdown。"
+            )
+            return sys_c, usr_c
+
+        try:
+            decision, meta = await call_json_with_retries(
+                call_fn, system_prompt, user_prompt,
+                agent_name=self.name, max_attempts=3, max_tokens=4096,
+                normalize=True, compact_prompt=compact_builder,
+                log_fn=lambda msg: log(self.name, "WARNING", msg),
+            )
+            if decision is None:
+                log(self.name, "ERROR",
+                    f"LLM 决策在 {meta.get('attempts', 3)} 次尝试后仍无法解析为 JSON",
+                    error=True)
+                return None
+            if meta.get("attempts", 1) > 1:
+                log(self.name, "INFO", f"LLM 决策经 {meta.get('attempts')} 次尝试解析成功")
+            return decision
         except Exception as e:
             log(self.name, "ERROR", f"LLM决策失败: {e}", error=True)
             return None
     def _parse_json(self, content: str) -> Optional[Dict[str, Any]]:
-        if not content:
-            print("LLM返回内容为空")
-            return None
-        # 去除可能的 Markdown 代码块
-        content = re.sub(r'```json\s*', '', content)
-        content = re.sub(r'```\s*', '', content)
-        # 尝试直接解析
-        try:
-            return json.loads(content)
-        except json.JSONDecodeError:
-            pass
-        # 尝试提取第一个完整 JSON 对象
-        start = content.find('{')
-        end = content.rfind('}') + 1
-        if start >= 0 and end > start:
-            try:
-                return json.loads(content[start:end])
-            except json.JSONDecodeError as e:
-                log(self.name, "WARNING", f"JSON 解析失败: {e}\n内容片段: {content[start:end][:2000]}")
-        return None
+        from shared.llm_json import extract_json_dict
+        return extract_json_dict(content)
 
     def _format_memory(self, memory: List[Dict]) -> str:
+        from shared.llm_json import clip_text
         lines = ["【任务完整上下文】"]
         for item in memory:
             role = item.get("role", "unknown")
-            content = item.get("content", "")
+            content = clip_text(item.get("content", ""), 6000)
             lines.append(f"[{role}] {content}")
         return "\n".join(lines)
 

@@ -524,6 +524,10 @@ class ConductorAgent:
         return response.choices[0].message.content
 
     async def _call_llm_async(self, system_prompt: str, user_prompt: str, task=None) -> str:
+        payload = await self._call_llm_payload_async(system_prompt, user_prompt, task=task, max_tokens=2000)
+        return payload.get("content", "")
+
+    async def _call_llm_payload_async(self, system_prompt: str, user_prompt: str, task=None, max_tokens: int = 4096) -> Dict[str, Any]:
         def _sync_call():
             return self.client.chat.completions.create(
                 model=self.model,
@@ -532,7 +536,7 @@ class ConductorAgent:
                     {"role": "user", "content": user_prompt}
                 ],
                 temperature=0.3,
-                max_tokens=2000
+                max_tokens=max_tokens
             )
 
         with concurrent.futures.ThreadPoolExecutor() as executor:
@@ -544,7 +548,14 @@ class ConductorAgent:
                 accumulate_usage(task, response, agent_name="conductor", model=self.model)
             except Exception:
                 pass
-        return response.choices[0].message.content
+        choice = response.choices[0]
+        message = choice.message
+        return {
+            "content": message.content or "",
+            "reasoning": getattr(message, "reasoning_content", "") or "",
+            "finish_reason": getattr(choice, "finish_reason", "") or "",
+            "tool_calls": getattr(message, "tool_calls", None),
+        }
 
     # ========== 提交任务 ==========
 
@@ -842,39 +853,71 @@ class ConductorAgent:
         except Exception:
             pass
 
+        from shared.llm_json import call_json_with_retries, clip_text
+
+        async def call_fn(sys_p: str, usr_p: str, tokens: int):
+            return await self._call_llm_payload_async(sys_p, usr_p, task=task, max_tokens=tokens)
+
+        def compact_builder():
+            recent = task.isolated_memory[-5:]
+            mem_lines = ["【最近上下文（精简）】"]
+            for item in recent:
+                mem_lines.append(f"[{item.get('role', 'unknown')}] {clip_text(item.get('content', ''), 2500)}")
+            compact_tools = "\n".join(
+                [line[:220] for line in str(tools_summary).splitlines()[:80]]
+            )[:7000]
+            sys_c = (
+                "你是任务执行专家，负责决定任务的下一个状态。"
+                "必须只返回严格 JSON：{\"state\":\"状态ID\",\"reasoning\":\"理由\",\"data\":{...}}。"
+                "可调度子 Agent 仅 creator/scavenger/engineer；judge 不通过 call_agent 调度。只返回JSON。"
+            )
+            try:
+                summary = self.registry.get_subagent_prompt_summary()
+                if summary:
+                    sys_c += "\n【当前可调度的子 Agent】\n" + summary
+            except Exception:
+                pass
+            usr_c = (
+                "\n".join(mem_lines)
+                + f"\n\n{states_desc}\n\n【可用工具（精简）】\n{compact_tools}\n\n"
+                "请直接输出最终 JSON，不要输出思考过程或 markdown。"
+            )
+            return sys_c, usr_c
+
         try:
-            content = await self._call_llm_async(system_prompt, user_prompt, task=task)
-            log_with_timestamp(self.name, "INFO", f"LLM 原始响应: {content[:200]}...")
-            return self._parse_json(content)
+            decision, meta = await call_json_with_retries(
+                call_fn, system_prompt, user_prompt,
+                agent_name=self.name, max_attempts=3, max_tokens=4096,
+                normalize=True, compact_prompt=compact_builder,
+                log_fn=lambda msg: log_with_timestamp(self.name, "WARNING", msg),
+            )
+            if decision is None:
+                log_with_timestamp(
+                    self.name, "ERROR",
+                    f"LLM 决策在 {meta.get('attempts', 3)} 次尝试后仍无法解析为 JSON",
+                    error=True,
+                )
+                return None
+            if meta.get("attempts", 1) > 1:
+                log_with_timestamp(self.name, "INFO", f"LLM 决策经 {meta.get('attempts')} 次尝试解析成功")
+            return decision
         except Exception as e:
             log_with_timestamp(self.name, "ERROR", f"LLM决策失败: {e}", error=True)
             return None
 
     def _parse_json(self, content: str) -> Optional[Dict[str, Any]]:
-        if not content:
-            return None
-
-        try:
-            return json.loads(content)
-        except json.JSONDecodeError:
-            pass
-
-        try:
-            start = content.find('{')
-            end = content.rfind('}') + 1
-            if start >= 0 and end > start:
-                return json.loads(content[start:end])
-        except json.JSONDecodeError:
-            pass
-
-        log_with_timestamp(self.name, "WARNING", f"无法解析 JSON: {content[:100]}...")
-        return None
+        from shared.llm_json import extract_json_dict
+        obj = extract_json_dict(content)
+        if obj is None:
+            log_with_timestamp(self.name, "WARNING", f"无法解析 JSON: {str(content or '')[:100]}...")
+        return obj
 
     def _format_memory(self, memory: List[Dict]) -> str:
+        from shared.llm_json import clip_text
         lines = ["【任务完整上下文】"]
         for item in memory:
             role = item.get("role", "unknown")
-            content = item.get("content", "")
+            content = clip_text(item.get("content", ""), 6000)
             lines.append(f"[{role}] {content}")
         return "\n".join(lines)
 

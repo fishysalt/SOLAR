@@ -22,9 +22,16 @@ def _persona(agent) -> str:
 
 
 async def _llm_json(agent, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
+    from shared.llm_json import call_json_with_retries
+    async def call_fn(sys_p: str, usr_p: str, tokens: int):
+        return await agent.call_llm_text(sys_p, usr_p, max_tokens=tokens)
     try:
-        text = await agent.call_llm_text(system_prompt, user_prompt)
-        return agent.parse_json_obj(text) or {}
+        obj, _meta = await call_json_with_retries(
+            call_fn, system_prompt, user_prompt,
+            agent_name="judge", max_attempts=3, max_tokens=3000, normalize=False,
+            log_fn=lambda msg: print(msg),
+        )
+        return obj or {}
     except Exception as e:
         print(f"[judge] LLM 调用失败: {e}")
         return {}

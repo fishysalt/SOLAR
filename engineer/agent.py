@@ -306,6 +306,31 @@ class EngineerAgent:
     # ========== 统一状态机 + 错误自愈状态机实现 ==========
 
     async def _call_llm_text(self, system_prompt: str, user_prompt: str, max_tokens: int = 2000, task=None) -> str:
+        payload = await self._call_llm_payload(system_prompt, user_prompt, max_tokens=max_tokens, task=task)
+        return payload.get("content", "")
+
+    async def _call_llm_payload(self, system_prompt: str, user_prompt: str, max_tokens: int = 4096, task=None) -> Dict[str, Any]:
+        """返回 content / reasoning_content / finish_reason / tool_calls 的原始结构。"""
+        # 兼容测试/外部对实例 _call_llm_text 的临时替换；恢复为原始 bound method 时不触发覆盖
+        override = self.__dict__.get("_call_llm_text")
+        if override is not None and getattr(override, "__func__", None) is type(self)._call_llm_text:
+            override = None
+        if override is not None:
+            try:
+                res = override(system_prompt, user_prompt, max_tokens=max_tokens, task=task)
+            except TypeError:
+                res = override(system_prompt, user_prompt)
+            if hasattr(res, "__await__"):
+                res = await res
+            if isinstance(res, dict):
+                return {
+                    "content": res.get("content") or "",
+                    "reasoning": res.get("reasoning") or "",
+                    "finish_reason": res.get("finish_reason") or "",
+                    "tool_calls": res.get("tool_calls"),
+                }
+            return {"content": str(res or ""), "reasoning": "", "finish_reason": "", "tool_calls": None}
+
         def _sync():
             resp = self.client.chat.completions.create(
                 model=self.model,
@@ -322,38 +347,40 @@ class EngineerAgent:
                     accumulate_usage(task, resp, agent_name="engineer", model=self.model)
                 except Exception:
                     pass
-            return resp.choices[0].message.content or ""
+            choice = resp.choices[0]
+            msg = choice.message
+            return {
+                "content": msg.content or "",
+                "reasoning": getattr(msg, "reasoning_content", "") or "",
+                "finish_reason": getattr(choice, "finish_reason", "") or "",
+                "tool_calls": getattr(msg, "tool_calls", None),
+            }
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, _sync)
 
     async def _heal_llm_json(self, system_prompt: str, user_prompt: str) -> Optional[Dict[str, Any]]:
-        raw = await self._call_llm_text(system_prompt, user_prompt, task=getattr(self, "_current_heal_task", None))
-        return self._parse_json_obj(raw)
+        from shared.llm_json import call_json_with_retries
+        async def call_fn(sys_p: str, usr_p: str, tokens: int):
+            return await self._call_llm_payload(
+                sys_p, usr_p, max_tokens=tokens, task=getattr(self, "_current_heal_task", None)
+            )
+        obj, _meta = await call_json_with_retries(
+            call_fn, system_prompt, user_prompt,
+            agent_name=self.name, max_attempts=3, max_tokens=4096, normalize=False,
+            log_fn=lambda msg: log(self.name, "WARNING", msg),
+        )
+        return obj
 
     def _parse_json_obj(self, content: str) -> Optional[Dict[str, Any]]:
-        if not content:
-            return None
-        text = re.sub(r"```json\s*", "", content)
-        text = re.sub(r"```\s*", "", text)
-        try:
-            obj = json.loads(text)
-            return obj if isinstance(obj, dict) else None
-        except Exception:
-            pass
-        start, end = text.find("{"), text.rfind("}") + 1
-        if start >= 0 and end > start:
-            try:
-                obj = json.loads(text[start:end])
-                return obj if isinstance(obj, dict) else None
-            except Exception:
-                return None
-        return None
+        from shared.llm_json import extract_json_dict
+        return extract_json_dict(content)
 
     def _format_iso_memory(self, memory: List[Dict]) -> str:
+        from shared.llm_json import clip_text
         lines = ["【任务完整上下文】"]
         for item in memory:
             role = item.get("role", "unknown")
-            content = str(item.get("content", ""))
+            content = clip_text(item.get("content", ""), 6000)
             if item.get("tool_name"):
                 lines.append(f"[{role}:{item.get('tool_name')}] {content}")
             else:
@@ -411,16 +438,48 @@ class EngineerAgent:
             f"{memory_text}\n\n{states_desc}\n\n【可用工具】\n{tools_summary}\n\n"
             "请选择下一步状态并只返回 JSON。"
         )
+        from shared.llm_json import call_json_with_retries, clip_text
+
+        def compact_builder():
+            recent = task.isolated_memory[-5:]
+            mem_lines = ["【最近上下文（精简）】"]
+            for item in recent:
+                role = item.get("role", "unknown")
+                mem_lines.append(f"[{role}] {clip_text(item.get('content', ''), 2500)}")
+            compact_tools = "\n".join(
+                [line[:220] for line in str(tools_summary).splitlines()[:80]]
+            )[:7000]
+            sys_c = (
+                "你是 Engineer，SOLAR_MA 的统一状态机 Agent。"
+                "必须只返回严格 JSON：{\"state\":\"状态ID\",\"reasoning\":\"理由\",\"data\":{...}}。"
+                "工具调用 state=call_tool, data={\"tool_name\":\"...\",\"args\":{...}}。"
+            )
+            if heal_guide:
+                sys_c += "\n" + heal_guide[:1800]
+            usr_c = (
+                "\n".join(mem_lines)
+                + f"\n\n{states_desc}\n\n【可用工具（精简）】\n{compact_tools}\n\n"
+                "请直接输出最终 JSON，不要输出思考过程或 markdown。"
+            )
+            return sys_c, usr_c
+
+        async def call_fn(sys_p: str, usr_p: str, tokens: int):
+            return await self._call_llm_payload(sys_p, usr_p, max_tokens=tokens, task=task)
+
         try:
-            raw = await self._call_llm_text(system_prompt, user_prompt, max_tokens=2200, task=task)
-            decision = self._parse_json_obj(raw)
+            decision, meta = await call_json_with_retries(
+                call_fn, system_prompt, user_prompt,
+                agent_name=self.name, max_attempts=3, max_tokens=4096,
+                normalize=True, compact_prompt=compact_builder,
+                log_fn=lambda msg: log(self.name, "WARNING", msg),
+            )
             if decision is None:
-                log(self.name, "WARNING", "LLM 决策无法解析为 JSON")
+                log(self.name, "ERROR",
+                    f"LLM 决策在 {meta.get('attempts', 3)} 次尝试后仍无法解析为 JSON，终止当前任务",
+                    error=True)
                 return None
-            if not decision.get("state"):
-                if decision.get("action") == "call_tool":
-                    return {"state": "call_tool", "reasoning": "", "data": {"tool_name": decision.get("tool_name"), "args": decision.get("args", {})}}
-                return None
+            if meta.get("attempts", 1) > 1:
+                log(self.name, "INFO", f"LLM 决策经 {meta.get('attempts')} 次尝试解析成功")
             return decision
         except Exception as e:
             log(self.name, "ERROR", f"LLM 状态决策失败: {e}", error=True)

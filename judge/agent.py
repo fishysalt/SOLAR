@@ -79,23 +79,8 @@ class JudgeAgent:
         self._current_task: Optional[JudgeTask] = None
 
     def parse_json_obj(self, text: str) -> Optional[Dict[str, Any]]:
-        if not text:
-            return None
-        t = re.sub(r"```json\s*", "", str(text))
-        t = re.sub(r"```\s*", "", t)
-        try:
-            obj = json.loads(t)
-            return obj if isinstance(obj, dict) else None
-        except Exception:
-            pass
-        s, e = t.find("{"), t.rfind("}") + 1
-        if s >= 0 and e > s:
-            try:
-                obj = json.loads(t[s:e])
-                return obj if isinstance(obj, dict) else None
-            except Exception:
-                return None
-        return None
+        from shared.llm_json import extract_json_dict
+        return extract_json_dict(text)
 
     async def call_llm_text(self, system_prompt: str, user_prompt: str, max_tokens: int = 1800) -> str:
         if self.client is None:

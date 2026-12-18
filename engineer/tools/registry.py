@@ -90,7 +90,10 @@ class ToolRegistry:
         
         lines = ["## 可用工具列表\n"]
         for tool in self._tools.values():
-            lines.append(f"- **{tool.name}**: {tool.description}")
+            desc = str(tool.description or "")
+            if len(desc) > 400:
+                desc = desc[:400] + "…"
+            lines.append(f"- **{tool.name}**: {desc}")
         return "\n".join(lines)
 
     def get_wait_time(self, tool_name: str) -> float:
