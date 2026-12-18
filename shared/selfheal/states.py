@@ -408,6 +408,54 @@ async def handle_heal_capability(agent, task, data: Dict[str, Any]) -> Optional[
     except Exception:
         pass
 
+    # 外部 MCP 能力获取：通过 MCP Broker 从百炼/腾讯云按需获取并注册只读 MCP
+    if plan is None and source in ("creator", "scavenger"):
+        try:
+            from shared.tools.mcp.broker import broker_disabled, get_broker
+            if not broker_disabled():
+                query = " ".join(str(x) for x in (
+                    ctx.get("instruction") or getattr(task, "instruction", ""),
+                    missing or "",
+                    error_text[:200],
+                ) if x)[:400]
+                broker_res = await asyncio.to_thread(
+                    get_broker().auto_acquire, query,
+                    missing_tool=str(missing or ""), target_agent=source, max_try=3,
+                )
+                reg = (broker_res or {}).get("registration") or {}
+                if broker_res.get("ok") and reg.get("ok") and reg.get("reloaded"):
+                    ctx["mcp_acquisition"] = {
+                        "provider": broker_res.get("provider"),
+                        "server_ref": broker_res.get("server_ref"),
+                        "server_name": broker_res.get("server_name"),
+                        "tools": broker_res.get("tools") or [],
+                        "registration": reg,
+                    }
+                    verification = {
+                        "ok": True,
+                        "source": "mcp_broker",
+                        "provider": broker_res.get("provider"),
+                        "server_ref": broker_res.get("server_ref"),
+                        "server_name": broker_res.get("server_name"),
+                        "tools": broker_res.get("tools") or [],
+                        "registration": reg,
+                    }
+                    ctx["verification"] = verification
+                    return await _retry_and_handle(
+                        agent, task, ctx.get("instruction", getattr(task, "instruction", "")),
+                        action_type="external_mcp_acquire",
+                        action_detail={
+                            "provider": broker_res.get("provider"),
+                            "server_ref": broker_res.get("server_ref"),
+                            "server_name": broker_res.get("server_name"),
+                            "target_agent": source,
+                            "tools": broker_res.get("tools") or [],
+                        },
+                        verification=verification,
+                    )
+        except Exception:
+            pass
+
     if plan is None:
         if isinstance(data.get("tool_plan"), dict):
             plan = data["tool_plan"]
@@ -776,8 +824,9 @@ def ensure_engineer_states(mysql_config: Optional[Dict[str, Any]] = None) -> Non
         ),
         (
             "heal_capability",
-            "【错误类型2 能力缺口】工具不存在/缺少能力：优先复用已有内置/MCP工具，否则本地生成工具并经过验证闸门"
-            "（语法/schema/冒烟/原参数重放）注册到目标子 Agent；本阶段不自动安装外部 MCP。",
+            "【错误类型2 能力缺口】工具不存在/缺少能力：优先复用已有内置/MCP工具；缺失时通过 MCP Broker "
+            "从百炼/腾讯云能力市场按需搜索、验证、注册只读 MCP 给目标子 Agent 并热重载；仍无合适 MCP 时本地生成工具"
+            "并经过验证闸门（语法/schema/冒烟/原参数重放）注册到目标子 Agent。",
             "shared.selfheal.states", "handle_heal_capability", 1, 0, 11,
         ),
         (

@@ -26,6 +26,7 @@ os.environ["SOLAR_SELFHEAL_AUTO_RESTART"] = "0"
 os.environ["SOLAR_HEAL_TRANSIENT_WAIT"] = "0"
 os.environ["SOLAR_DISABLE_ENGINEER_MCP"] = "1"
 os.environ["SOLAR_DISABLE_ALEMBIC"] = "1"
+os.environ["SOLAR_DISABLE_MCP_BROKER"] = "1"
 
 from shared.config import get_mysql_config
 from shared.selfheal import classifier, store, recovery, transport

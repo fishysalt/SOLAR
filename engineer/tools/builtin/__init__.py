@@ -25,6 +25,7 @@ from .error_fixer import (
 )
 
 from .tool_gen import TOOL_GEN_TOOLS
+from .mcp_market import MCP_MARKET_TOOLS
 
 ENGINEER_BUILTIN_TOOLS = [
     # 记忆操作
@@ -46,4 +47,6 @@ ENGINEER_BUILTIN_TOOLS = [
     RECORD_TREATMENT_TOOL,
     # 工具自生成 / MCP 配置
     *TOOL_GEN_TOOLS,
+    # MCP 能力市场（百炼/腾讯云按需获取与调用）
+    *MCP_MARKET_TOOLS,
 ]
