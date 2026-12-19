@@ -461,6 +461,26 @@ async def handle_heal_capability(agent, task, data: Dict[str, Any]) -> Optional[
         except Exception:
             pass
 
+    # 简单读写文件等确定型能力缺口：先走确定性兜底，避免每次等待 LLM 生成导致超时
+    if plan is None:
+        fast_plan = _fallback_capability_plan(ctx, missing, original_args)
+        if isinstance(fast_plan, dict) and fast_plan.get("code"):
+            fast_plan = dict(fast_plan)
+            if missing and re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,59}$", str(missing)):
+                fast_plan["name"] = str(missing)
+            fast_verify = tool_gate.verify_and_register_local_tool(
+                fast_plan, target_agent=source, original_args=original_args or None,
+            )
+            if fast_verify.get("ok"):
+                ctx["verification"] = fast_verify
+                return await _retry_and_handle(
+                    agent, task, ctx.get("instruction", getattr(task, "instruction", "")),
+                    action_type="generate_local_tool_fastpath",
+                    action_detail={"tool_name": fast_plan.get("name"),
+                                   "plan": {k: v for k, v in fast_plan.items() if k != "code"}},
+                    verification=fast_verify,
+                )
+
     if plan is None:
         if isinstance(data.get("tool_plan"), dict):
             plan = data["tool_plan"]
