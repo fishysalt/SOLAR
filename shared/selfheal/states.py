@@ -487,6 +487,24 @@ async def handle_heal_capability(agent, task, data: Dict[str, Any]) -> Optional[
     )
     ctx["verification"] = verification
     if not verification.get("ok"):
+        # LLM 生成的代码可能语法错误/忽略工作区约束；失败时用确定性兜底计划再验证一次
+        fb_plan = _fallback_capability_plan(ctx, missing, original_args)
+        if isinstance(fb_plan, dict) and fb_plan.get("code") and fb_plan.get("code") != plan.get("code"):
+            fb_plan = dict(fb_plan)
+            if missing and re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,59}$", str(missing)):
+                fb_plan["name"] = str(missing)
+            fb_verification = tool_gate.verify_and_register_local_tool(
+                fb_plan, target_agent=source, original_args=original_args or None,
+            )
+            if fb_verification.get("ok"):
+                ctx["verification"] = fb_verification
+                return await _retry_and_handle(
+                    agent, task, ctx.get("instruction", getattr(task, "instruction", "")),
+                    action_type="generate_local_tool_fallback",
+                    action_detail={"tool_name": fb_plan.get("name"),
+                                   "plan": {k: v for k, v in fb_plan.items() if k != "code"}},
+                    verification=fb_verification,
+                )
         return _final_result_failed(
             agent, task,
             f"本地工具生成/验证闸门未通过: {verification.get('error', 'unknown')}",
@@ -526,7 +544,11 @@ async def _propose_capability_plan(agent, ctx: Dict[str, Any], missing: str, ori
         for a in obj.get("actions") or []:
             if isinstance(a, dict) and (a.get("code") or a.get("type") in ("generate_local_tool", "generate_tool")):
                 return a
-    # 离线/LLM不可用时的确定性兜底（复用旧修复的 write/read/base64 模式，仅取 generate_local_tool 动作）
+    return _fallback_capability_plan(ctx, missing, original_args)
+
+
+def _fallback_capability_plan(ctx: Dict[str, Any], missing: str, original_args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """离线/LLM 输出不合格时的确定性兜底（write/read/base64 模式）。"""
     try:
         from engineer.repair import _fallback_actions
         error_log = {
