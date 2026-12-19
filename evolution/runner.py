@@ -33,6 +33,7 @@ if str(ROOT) not in sys.path:
 
 from shared.config import get_mysql_config
 from evolution.tasks import judge_task, make_tasks, prepare_workspace, render_instruction
+from evolution.baselines import run_react, run_vanilla
 
 
 AGENTS = [
@@ -359,6 +360,21 @@ def _write_error_for_task(error_dir: Path, agent: str, task_id: str, instruction
     return _runner_record_error(error_dir, agent, task_id, instruction, "output_mismatch", message, auto_dispatch=False)
 
 
+def _task_tokens(cfg: Dict[str, Any], task_id: str) -> int:
+    try:
+        conn = _db_conn(cfg)
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT COALESCE(SUM(total_tokens),0) AS t FROM agent_task_metrics WHERE task_id=%s", (task_id,))
+            row = cur.fetchone()
+            cur.close()
+            return int((row or {}).get("t") or 0)
+        finally:
+            conn.close()
+    except Exception:
+        return 0
+
+
 def sample_tasks(tasks: List[Dict[str, Any]], limit: Optional[int]) -> List[Dict[str, Any]]:
     """按类别轮询采样，保证小样本 smoke 同时覆盖基础工具和能力缺口任务。"""
     if not limit or limit <= 0 or limit >= len(tasks):
@@ -549,6 +565,7 @@ def run_arm(
                     "tools_after": tools_now,
                     "lessons_count": lessons_count,
                     "fixed_repairs_total": fixed_count,
+                    "tokens": _task_tokens(cfg, task_id),
                 }
                 results.append(row)
                 print(
@@ -562,6 +579,75 @@ def run_arm(
     finally:
         services.stop()
     return {"arm": arm, "db": db_name, "results": results}
+
+
+def run_light_arm(arm: str, rounds: int, run_dir: Path, only: Optional[List[str]],
+                  limit: Optional[int] = None) -> Dict[str, Any]:
+    """Vanilla / ReAct 轻量对照臂：不启动 Agent 服务，仅消耗单模型 LLM token。"""
+    arm_dir = run_dir / arm
+    workspace = arm_dir / "workspace"
+    error_dir = arm_dir / "errors"
+    if arm_dir.exists():
+        shutil.rmtree(arm_dir)
+    arm_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[runner] === light arm={arm} rounds={rounds} ===")
+    results: List[Dict[str, Any]] = []
+    for round_idx in range(1, rounds + 1):
+        tasks = sample_tasks(make_tasks(workspace, round_idx, only=only), limit)
+        prepare_workspace(workspace, tasks)
+        print(f"[runner] arm={arm} round={round_idx} tasks={len(tasks)}")
+        for task in tasks:
+            instr = render_instruction(task)
+            task_id = f"evo_{arm}_r{round_idx}_{task['id']}_{uuid.uuid4().hex[:6]}"
+            t0 = time.time()
+            try:
+                resp = run_vanilla(instr) if arm == "vanilla" else run_react(instr)
+            except Exception as e:
+                resp = {"status": "error", "error": f"{type(e).__name__}: {e}", "usage": {"total_tokens": 0}}
+            elapsed = round(time.time() - t0, 2)
+            answer_text = str(resp.get("message") or resp.get("error") or "")
+            judge = judge_task(task, answer_text, workspace)
+            task_ok = bool(judge.get("ok")) and resp.get("status") == "success"
+            error_ids: List[str] = []
+            if not task_ok:
+                eid = _write_error_for_task(
+                    error_dir, task["target"], task_id, instr,
+                    f"任务输出未通过判分: status={resp.get('status')} answer={answer_text[:300]} judge={judge.get('detail')}",
+                    arm,
+                )
+                error_ids = [eid]
+            tokens = int((resp.get("usage") or {}).get("total_tokens", 0) or 0)
+            row = {
+                "arm": arm,
+                "round": round_idx,
+                "task_id": task_id,
+                "task": task["id"],
+                "category": task["category"],
+                "target": task["target"],
+                "instruction": instr,
+                "status": resp.get("status"),
+                "response": resp,
+                "answer": answer_text[:1000],
+                "judge": judge,
+                "passed": task_ok,
+                "elapsed_s": elapsed,
+                "error_ids": error_ids,
+                "repairs": [],
+                "tools_after": ["calculator", "sorted_words", "text_stats", "text_transform"],
+                "lessons_count": 0,
+                "fixed_repairs_total": 0,
+                "tokens": tokens,
+            }
+            results.append(row)
+            print(
+                f"[runner] {arm} r{round_idx} {task['id']}: {'PASS' if row['passed'] else 'FAIL'} "
+                f"status={row['status']} elapsed={elapsed}s tokens={tokens}"
+            )
+            (run_dir / "results.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False, default=str) for r in results) + "\n",
+                encoding="utf-8",
+            )
+    return {"arm": arm, "db": None, "results": results}
 
 
 def summarize(all_results: List[Dict[str, Any]], rounds: int) -> Dict[str, Any]:
@@ -583,6 +669,7 @@ def summarize(all_results: List[Dict[str, Any]], rounds: int) -> Dict[str, Any]:
                 "errors": errors,
                 "repairs_fixed": fixed,
                 "avg_elapsed_s": round(sum(r["elapsed_s"] for r in rr) / len(rr), 2) if rr else 0.0,
+                "tokens": sum(int(r.get("tokens") or 0) for r in rr),
                 "by_category": {
                     cat: {
                         "passed": sum(1 for r in rr if r["category"] == cat and r["passed"]),
@@ -605,6 +692,7 @@ def summarize(all_results: List[Dict[str, Any]], rounds: int) -> Dict[str, Any]:
             "auto_repair_success_rate": round(repaired / errors, 3) if errors else None,
             "generated_tools": gen_tools,
             "avg_elapsed_s": round(sum(r["elapsed_s"] for r in rows) / total, 2) if total else 0.0,
+            "tokens": sum(int(r.get("tokens") or 0) for r in rows),
         }
         summary["arms"][arm] = arm_summary
     if "baseline" in summary["arms"] and "evolve" in summary["arms"]:
@@ -711,7 +799,10 @@ def main():
         shutil.copytree(gen_dir, gen_backup)
     try:
         for arm in arms:
-            r = run_arm(arm, args.rounds, run_dir, only, args.repair_wait, args.limit or None)
+            if arm in ("vanilla", "react"):
+                r = run_light_arm(arm, args.rounds, run_dir, only, args.limit or None)
+            else:
+                r = run_arm(arm, args.rounds, run_dir, only, args.repair_wait, args.limit or None)
             all_results.extend(r["results"])
     finally:
         if gen_backup.exists():

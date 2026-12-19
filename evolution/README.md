@@ -30,6 +30,9 @@ python -m evolution.runner --list-tasks
 
 # 按类别分层小样本 smoke（控制 token 成本）
 python -m evolution.runner --arms baseline,evolve --rounds 1 --limit 8 --run-id smoke_phase1
+
+# Phase 1 四臂对照：Vanilla(无ReAct/无工具) / React(单Agent) / baseline(NoEvo) / evolve(Full)
+python -m evolution.runner --arms vanilla,react,baseline,evolve --rounds 1 --limit 8 --run-id phase1_four_arm
 ```
 
 ## Phase 1 成本与隔离
