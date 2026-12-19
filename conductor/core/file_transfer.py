@@ -28,8 +28,19 @@ class FileTransfer:
     
     def reset(self):
         """重置共享文件夹（每次启动时调用）"""
+        # 多 Agent 服务可能同时启动；共享 temp 目录清理失败不应导致进程启动崩溃
         if self.base_dir.exists():
-            shutil.rmtree(self.base_dir)
+            try:
+                for child in list(self.base_dir.iterdir()):
+                    try:
+                        if child.is_dir():
+                            shutil.rmtree(child, ignore_errors=True)
+                        else:
+                            child.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
         self.base_dir.mkdir(parents=True, exist_ok=True)
         
         self.input_dir = self.base_dir / "input"
