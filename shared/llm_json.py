@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import os
 import re
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
@@ -318,11 +319,17 @@ async def call_json_with_retries(
 
     for attempt in range(max_attempts):
         sys_p, usr_p = system_prompt, user_prompt
-        tokens = int(max_tokens)
+        # 推理模型（如 deepseek-v4-pro）会先消耗大量 reasoning tokens；
+        # 预算过小会导致 content 为空（finish_reason=length），这里给足基础预算并在截断时翻倍重试。
+        floor = int(os.getenv("SOLAR_JSON_MAX_TOKENS", "8192") or 8192)
+        tokens = max(int(max_tokens), floor)
         if attempt == 0:
             pass
         elif attempt == 1:
-            tokens = max(tokens, 4096)
+            if last_finish == "length":
+                tokens = max(tokens * 2, 16384)
+            else:
+                tokens = max(tokens, floor)
             hint = (
                 "\n\n[系统格式纠正] 你上一次输出无法解析为严格 JSON。"
                 "请只返回一个 JSON 对象，不要 markdown 代码块、不要解释文字、不要输出思考过程。"
@@ -340,7 +347,10 @@ async def call_json_with_retries(
             else:
                 usr_p = user_prompt + "\n\n请重新输出完整、合法的单个 JSON 对象，只输出JSON。"
         else:
-            tokens = max(tokens, 4096)
+            if last_finish == "length":
+                tokens = max(tokens * 2, 16384)
+            else:
+                tokens = max(tokens, floor)
             if compact_prompt is not None:
                 try:
                     sys_p, usr_p = compact_prompt()
