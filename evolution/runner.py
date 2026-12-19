@@ -234,7 +234,7 @@ class ServiceManager:
                 pass
 
 
-def _call_creator(instruction: str, task_id: str, user_id: str, timeout: float = 180.0) -> Dict[str, Any]:
+def _call_creator(instruction: str, task_id: str, user_id: str, timeout: float = 360.0) -> Dict[str, Any]:
     return _http_json(
         "POST",
         "http://127.0.0.1:7861/api/task",
@@ -243,7 +243,7 @@ def _call_creator(instruction: str, task_id: str, user_id: str, timeout: float =
     )
 
 
-def _call_conductor(instruction: str, user_id: str, timeout: float = 180.0) -> Dict[str, Any]:
+def _call_conductor(instruction: str, user_id: str, timeout: float = 360.0) -> Dict[str, Any]:
     r = _http_json("POST", "http://127.0.0.1:7860/api/chat", {"user_id": user_id, "message": instruction}, timeout=30)
     task_id = r.get("task_id")
     if not task_id:
