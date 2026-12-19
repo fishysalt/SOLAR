@@ -10,8 +10,81 @@ import asyncio
 import functools
 import os
 import re
+import inspect
 from typing import Optional, Dict, Any, List, Callable, Tuple
 from .models import ToolInfo, ToolType
+
+
+def _normalize_tool_kwargs(func, parameters, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """将 LLM 常见的近义参数名映射到工具 schema/函数签名，避免 path/file_path、query/keyword 等小误差直接失败。"""
+    if not isinstance(kwargs, dict):
+        return kwargs or {}
+    props = {}
+    try:
+        props = (parameters or {}).get("properties") or {}
+    except Exception:
+        props = {}
+    sig_params = {}
+    has_var_kw = False
+    try:
+        sig = inspect.signature(func)
+        for pname, p in sig.parameters.items():
+            if p.kind == inspect.Parameter.VAR_KEYWORD:
+                has_var_kw = True
+            elif p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+                sig_params[pname] = p
+    except Exception:
+        pass
+    allowed = set(props.keys()) | set(sig_params.keys())
+    if not allowed or (has_var_kw and not props):
+        return kwargs
+    groups = [
+        {"path", "file_path", "filename", "file", "filepath", "rel_path"},
+        {"name", "tool_name", "tool", "func_name", "function_name"},
+        {"keyword", "query", "q", "search", "search_query", "term"},
+        {"text", "content", "input", "raw_text", "data"},
+        {"message", "error", "error_message", "err"},
+        {"description", "desc"},
+        {"parameters", "params", "schema", "args_schema"},
+        {"target_agents", "targets", "agents", "target_agent", "agent"},
+        {"category", "cat", "kind"},
+        {"code", "source", "implementation"},
+    ]
+    alias_for = {}
+    for group in groups:
+        present = sorted(group & allowed)
+        if not present:
+            continue
+        canonical = present[0]
+        for a in group:
+            alias_for.setdefault(a, canonical)
+    out: Dict[str, Any] = {}
+    unknown: Dict[str, Any] = {}
+    for k, v in kwargs.items():
+        key = str(k)
+        if key in allowed:
+            out[key] = v
+            continue
+        canonical = alias_for.get(key)
+        if canonical and canonical not in out:
+            out[canonical] = v
+            continue
+        unknown[key] = v
+    required = []
+    try:
+        required = list((parameters or {}).get("required") or [])
+    except Exception:
+        required = []
+    if not required and len(sig_params) == 1:
+        required = list(sig_params.keys())
+    missing = [r for r in required if r not in out and r in allowed]
+    if len(missing) == 1 and len(unknown) == 1:
+        out[missing[0]] = next(iter(unknown.values()))
+        unknown = {}
+    if not has_var_kw:
+        return out
+    out.update(unknown)
+    return out
 
 
 class ToolRegistry:
@@ -583,6 +656,7 @@ class ToolRegistry:
         tool = self.get_tool(name)
         if not tool:
             return f"❌ 工具不存在: {name}", 0.0
+        kwargs = _normalize_tool_kwargs(getattr(tool, "func", None), getattr(tool, "parameters", None), kwargs)
 
         start_time = time.time()
         success = False

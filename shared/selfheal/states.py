@@ -503,7 +503,10 @@ async def handle_heal_capability(agent, task, data: Dict[str, Any]) -> Optional[
 async def _propose_capability_plan(agent, ctx: Dict[str, Any], missing: str, original_args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     system = (
         "你是 Engineer。请为缺失的本地工具生成一个最小可用的 Python 纯标准库实现，"
-        "定义 def run(**kwargs) -> str，不访问工作区以外的文件，不联网。只返回严格 JSON："
+        "定义 def run(**kwargs) -> str，不访问工作区以外的文件，不联网。"
+        "工作区根目录必须通过 os.environ.get('SOLAR_TOOL_WORKSPACE', <默认工作区>) 读取，"
+        "禁止使用 Path.cwd() 或硬编码绝对路径；相对路径只能落在该工作区内。"
+        "只返回严格 JSON："
         '{"name":"工具名","description":"描述","parameters":{"type":"object","properties":{},"required":[]},'
         '"code":"def run(**kwargs): ...","test_args":{...}}'
     )

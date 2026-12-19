@@ -40,6 +40,8 @@ def _replay_tool(tool_name: str, args: Dict[str, Any], timeout: int = 20) -> Dic
         f"sys.path.insert(0, {str(ROOT)!r})\n"
         f"m = importlib.import_module('shared.tools.generated.{tool_name}')\n"
         f"args = json.loads({args_literal})\n"
+        "from shared.tools.registry import _normalize_tool_kwargs\n"
+        "args = _normalize_tool_kwargs(getattr(m.TOOL, 'func', None), getattr(m.TOOL, 'parameters', None), args)\n"
         "print('__RESULT__' + str(m.TOOL.func(**args)))\n"
     )
     env = os.environ.copy()
@@ -56,7 +58,7 @@ def _replay_tool(tool_name: str, args: Dict[str, Any], timeout: int = 20) -> Dic
             temp_ws = None
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", script], cwd=str(ROOT), capture_output=True,
+            [sys.executable, "-c", script], cwd=(temp_ws or str(ROOT)), capture_output=True,
             text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env,
         )
     except Exception as e:

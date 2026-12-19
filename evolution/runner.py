@@ -300,9 +300,88 @@ def _wait_repairs(cfg: Dict[str, Any], error_ids: List[str], timeout: float = 15
     return last_rows
 
 
+def _selfheal_repairs(cfg: Dict[str, Any], task_id: str) -> List[Dict[str, Any]]:
+    """读取新 selfheal 自愈链的 case/attempt 记录（自愈在返回最终结果前已完成）。"""
+    try:
+        conn = _db_conn(cfg)
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT repair_id, status, error_type, attempt_count, final_error, created_at, updated_at "
+                "FROM selfheal_cases WHERE task_id=%s ORDER BY id",
+                (task_id,),
+            )
+            cases = cur.fetchall()
+            out: List[Dict[str, Any]] = []
+            for c in cases:
+                cur.execute(
+                    "SELECT attempt_no, error_type, state_from, state_to, action_type, action_json, "
+                    "verification_json, result_status, error_message FROM selfheal_attempts "
+                    "WHERE repair_id=%s ORDER BY id",
+                    (c["repair_id"],),
+                )
+                attempts = cur.fetchall()
+                actions = []
+                for a in attempts:
+                    try:
+                        actions.append(json.loads(a.get("action_json") or "{}"))
+                    except Exception:
+                        actions.append(a.get("action_json"))
+                status = "fixed" if c.get("status") == "success" else (
+                    "repair_failed" if c.get("status") == "terminal_failed" else c.get("status")
+                )
+                out.append({
+                    "repair_id": c["repair_id"],
+                    "error_id": c["repair_id"],
+                    "status": status,
+                    "error_type": c.get("error_type") or "",
+                    "attempt_count": c.get("attempt_count"),
+                    "final_error": (c.get("final_error") or "")[:500],
+                    "diagnosis": c.get("error_type") or "",
+                    "actions": actions,
+                    "verification": [a.get("verification_json") for a in attempts if a.get("verification_json")][-1:] or None,
+                    "attempts": [
+                        {k: a.get(k) for k in ("attempt_no", "error_type", "state_from", "state_to",
+                                               "action_type", "result_status", "error_message")}
+                        for a in attempts
+                    ],
+                })
+            cur.close()
+            return out
+        finally:
+            conn.close()
+    except Exception:
+        return []
+
+
 def _write_error_for_task(error_dir: Path, agent: str, task_id: str, instruction: str, message: str, arm: str) -> str:
-    auto = arm == "evolve"
-    return _runner_record_error(error_dir, agent, task_id, instruction, "output_mismatch", message, auto_dispatch=auto)
+    # 新自愈链路在子 Agent 内部自动拦截；runner 只记录未被自愈覆盖的输出错误，不再调用旧 /api/repair
+    return _runner_record_error(error_dir, agent, task_id, instruction, "output_mismatch", message, auto_dispatch=False)
+
+
+def sample_tasks(tasks: List[Dict[str, Any]], limit: Optional[int]) -> List[Dict[str, Any]]:
+    """按类别轮询采样，保证小样本 smoke 同时覆盖基础工具和能力缺口任务。"""
+    if not limit or limit <= 0 or limit >= len(tasks):
+        return tasks
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for t in tasks:
+        groups.setdefault(t.get("category", "other"), []).append(t)
+    order = ["basic_tool", "capability_gap", "heldout", "task_chain"]
+    cats = [c for c in order if c in groups] + sorted(c for c in groups if c not in order)
+    picked: List[Dict[str, Any]] = []
+    idx = 0
+    while len(picked) < limit:
+        progressed = False
+        for c in cats:
+            if idx < len(groups[c]):
+                picked.append(groups[c][idx])
+                progressed = True
+                if len(picked) >= limit:
+                    break
+        if not progressed:
+            break
+        idx += 1
+    return picked
 
 
 def run_arm(
@@ -311,6 +390,7 @@ def run_arm(
     run_dir: Path,
     only: Optional[List[str]],
     repair_wait: float,
+    limit: Optional[int] = None,
 ) -> Dict[str, Any]:
     db_name = f"solar_evo_{arm}"
     arm_dir = run_dir / arm
@@ -340,7 +420,17 @@ def run_arm(
             "SOLAR_TOOL_WORKSPACE": str(workspace),
             "SOLAR_EVOLUTION_ENABLED": "0" if arm == "baseline" else "1",
             "SOLAR_DISABLE_AUTO_REPAIR": "1" if arm == "baseline" else "0",
+            # baseline 关闭新的统一自愈拦截；evolve 开启
+            "SOLAR_DISABLE_SELFHEAL": "1" if arm == "baseline" else "0",
+            # Phase 1 内部任务不使用任何付费外部 MCP/百炼/腾讯云工具
+            "SOLAR_DISABLE_MCP_BROKER": "1",
             "SOLAR_DISABLE_ENGINEER_MCP": "1",
+            # 隔离评测关闭 LingDT 评分/Judge worker 与自动代码补丁，避免额外费用和副作用
+            "SOLAR_DISABLE_JUDGE_SCORING": "1",
+            "SOLAR_DISABLE_JUDGE_WORKER": "1",
+            "SOLAR_JUDGE_AUTO_RESTART": "0",
+            "SOLAR_SELFHEAL_LIVE_CODE_PATCH": "0",
+            "SOLAR_AWAITING_CONFIRMATION_TIMEOUT": "0",
             "ENGINEER_API_URL": "http://127.0.0.1:7863",
             "LANGFUSE_TRACING_ENABLED": "false",
             "LANGFUSE_ENABLED": "false",
@@ -356,7 +446,7 @@ def run_arm(
     try:
         services.start()
         for round_idx in range(1, rounds + 1):
-            tasks = make_tasks(workspace, round_idx, only=only)
+            tasks = sample_tasks(make_tasks(workspace, round_idx, only=only), limit)
             prepare_workspace(workspace, tasks)
             print(f"[runner] arm={arm} round={round_idx} tasks={len(tasks)}")
             for task in tasks:
@@ -391,8 +481,12 @@ def run_arm(
                     e for e in index_after.get("errors", [])
                     if e.get("error_id") not in seen_error_ids and e.get("task_id") == task_id
                 ]
-                # 若任务失败但没有服务端错误记录（例如模型直接拒答/答错），由 runner 记录为 output_mismatch
-                if not task_ok and not new_errors:
+                # 新统一自愈：按 task_id 读取 selfheal_cases/attempts
+                repairs: List[Dict[str, Any]] = []
+                if arm != "baseline":
+                    repairs = _selfheal_repairs(cfg, task_id)
+                # 若任务失败但既无服务端错误记录也无自愈 case（例如模型直接答错），由 runner 记录为 output_mismatch
+                if not task_ok and not new_errors and not repairs:
                     eid = _write_error_for_task(
                         error_dir,
                         task["target"],
@@ -404,9 +498,8 @@ def run_arm(
                     new_errors = [{"error_id": eid, "task_id": task_id}]
 
                 error_ids = [e["error_id"] for e in new_errors]
-                repairs: List[Dict[str, Any]] = []
-                if arm != "baseline" and error_ids:
-                    repairs = _wait_repairs(cfg, error_ids, timeout=repair_wait)
+                if repairs:
+                    error_ids = [r["repair_id"] for r in repairs]
 
                 # 汇总本轮后工具/经验数量
                 try:
@@ -418,6 +511,11 @@ def run_arm(
                     lessons_count = cur.fetchone()["c"]
                     cur.execute("SELECT COUNT(*) AS c FROM solar_evolution_repairs WHERE status='fixed'")
                     fixed_count = cur.fetchone()["c"]
+                    try:
+                        cur.execute("SELECT COUNT(*) AS c FROM selfheal_cases WHERE status='success'")
+                        fixed_count += cur.fetchone()["c"]
+                    except Exception:
+                        pass
                     cur.close()
                     conn.close()
                 except Exception:
@@ -570,9 +668,10 @@ def write_report(run_dir: Path, all_results: List[Dict[str, Any]], summary: Dict
         lines.append("")
     lines.append("## 附注")
     lines.append("")
-    lines.append("- `baseline`：关闭自进化（SOLAR_EVOLUTION_ENABLED=0, SOLAR_DISABLE_AUTO_REPAIR=1），仅记录错误不修复。")
-    lines.append("- `evolve`：开启自进化，失败自动记录错误并派单给 Engineer；Engineer 生成工具/经验并验证注册，目标 Agent 下一次任务自动加载。")
+    lines.append("- `baseline`：关闭自进化（SOLAR_EVOLUTION_ENABLED=0, SOLAR_DISABLE_AUTO_REPAIR=1, SOLAR_DISABLE_SELFHEAL=1），仅记录错误不修复。")
+    lines.append("- `evolve`：开启自进化，失败自动记录错误并交给 Engineer 自愈；Engineer 生成工具/经验并验证注册，目标 Agent 下一次任务自动加载。")
     lines.append("- 两臂使用独立数据库（solar_evo_baseline / solar_evo_evolve）、独立错误目录与 workspace，任务与判分规则一致。")
+    lines.append("- Phase 1 内部评测统一禁用付费外部 MCP/百炼/腾讯云 Broker、LingDT 评分/Judge worker 与自动代码补丁；所有工具为本地确定性工具，仅消耗 DeepSeek token。")
     report_path = run_dir / "report.md"
     report_path.write_text("\n".join(lines), encoding="utf-8")
     return report_path
@@ -583,20 +682,46 @@ def main():
     ap.add_argument("--arms", default="baseline,evolve")
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--only", default="", help="逗号分隔的任务 id 过滤")
+    ap.add_argument("--limit", type=int, default=0, help="每轮按类别分层采样前 N 个任务（0=全量 60 个）")
+    ap.add_argument("--list-tasks", action="store_true", help="只打印任务集统计与任务 id，不执行评测")
     ap.add_argument("--run-id", default=None)
     ap.add_argument("--repair-wait", type=float, default=150.0)
     args = ap.parse_args()
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
     only = [x.strip() for x in args.only.split(",") if x.strip()] or None
+    if args.list_tasks:
+        all_tasks = make_tasks(ROOT / "evolution_runs" / "_task_list_workspace", 1, only=only)
+        cats: Dict[str, int] = {}
+        for t in all_tasks:
+            cats[t["category"]] = cats.get(t["category"], 0) + 1
+        print(f"total={len(all_tasks)} categories={json.dumps(cats, ensure_ascii=False)}")
+        for t in all_tasks:
+            print(f"  {t['category']:16s} {t['id']}")
+        return
     run_id = args.run_id or datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir = ROOT / "evolution_runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     all_results: List[Dict[str, Any]] = []
+    # 备份生产 generated 目录，实验结束后原样恢复，避免评测清空生产已生成工具
+    gen_dir = ROOT / "shared" / "tools" / "generated"
+    gen_backup = run_dir / ".generated_backup"
+    if gen_backup.exists():
+        shutil.rmtree(gen_backup, ignore_errors=True)
+    if gen_dir.exists():
+        shutil.copytree(gen_dir, gen_backup)
     try:
         for arm in arms:
-            r = run_arm(arm, args.rounds, run_dir, only, args.repair_wait)
+            r = run_arm(arm, args.rounds, run_dir, only, args.repair_wait, args.limit or None)
             all_results.extend(r["results"])
     finally:
+        if gen_backup.exists():
+            try:
+                if gen_dir.exists():
+                    shutil.rmtree(gen_dir)
+                shutil.copytree(gen_backup, gen_dir)
+                shutil.rmtree(gen_backup, ignore_errors=True)
+            except Exception as e:
+                print(f"[runner] restore generated tools failed: {e}")
         summary = summarize(all_results, args.rounds)
         (run_dir / "results.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         report_path = write_report(run_dir, all_results, summary)

@@ -1,6 +1,7 @@
 """工具注册器 - 支持 LLM 驱动的工具调用"""
 
 import re
+import inspect
 from typing import Dict, List, Callable, Any, Optional
 from dataclasses import dataclass
 
@@ -70,10 +71,83 @@ class ToolRegistry:
             return f"❌ 工具不存在: {name}"
         
         try:
+            kwargs = self._normalize_kwargs(tool, kwargs)
             result = tool.func(**kwargs)
             return str(result)
         except Exception as e:
             return f"❌ 工具执行失败: {str(e)}"
+
+    @staticmethod
+    def _normalize_kwargs(tool: ToolInfo, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        """把 LLM 常见的近义参数名映射到工具 schema，避免 query/keyword、tool_name/name 这类小错直接失败。"""
+        props = {}
+        try:
+            props = (tool.parameters or {}).get("properties") or {}
+        except Exception:
+            props = {}
+        sig_params = {}
+        has_var_kw = False
+        try:
+            sig = inspect.signature(tool.func)
+            for pname, p in sig.parameters.items():
+                if p.kind == inspect.Parameter.VAR_KEYWORD:
+                    has_var_kw = True
+                elif p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+                    sig_params[pname] = p
+        except Exception:
+            pass
+        allowed = set(props.keys()) | set(sig_params.keys())
+        if not allowed and not has_var_kw:
+            return kwargs
+        if has_var_kw and not props:
+            return kwargs
+        # 仅在目标参数确实存在时使用近义映射
+        alias_groups = [
+            ("name", {"name", "tool_name", "tool", "func_name", "function_name"}),
+            ("keyword", {"keyword", "query", "q", "search", "search_query", "term"}),
+            ("text", {"text", "content", "input", "raw_text"}),
+            ("message", {"message", "error", "error_message", "err"}),
+            ("path", {"path", "file_path", "filename", "file"}),
+            ("description", {"description", "desc"}),
+            ("parameters", {"parameters", "params", "schema", "args_schema"}),
+            ("target_agents", {"target_agents", "targets", "agent", "agents", "target_agent"}),
+            ("category", {"category", "cat", "kind"}),
+            ("code", {"code", "source", "implementation"}),
+        ]
+        alias_for = {}
+        for canonical, aliases in alias_groups:
+            if canonical in allowed:
+                for a in aliases:
+                    alias_for.setdefault(a, canonical)
+        out = {}
+        unknown = {}
+        for k, v in kwargs.items():
+            key = str(k)
+            if key in allowed:
+                out[key] = v
+                continue
+            canonical = alias_for.get(key)
+            if canonical and canonical not in out:
+                out[canonical] = v
+                continue
+            unknown[key] = v
+        # 若仍缺必填参数且只剩一个未知值，尝试补到唯一缺失的必填参数
+        required = []
+        try:
+            required = list((tool.parameters or {}).get("required") or [])
+        except Exception:
+            required = []
+        if not required and len(sig_params) == 1:
+            required = list(sig_params.keys())
+        missing = [r for r in required if r not in out and r in allowed]
+        if len(missing) == 1 and len(unknown) == 1:
+            out[missing[0]] = next(iter(unknown.values()))
+            unknown = {}
+        # 多余参数：仅在函数不接受 **kwargs 时丢弃，避免 LLM 误填字段导致整个调用失败
+        if not has_var_kw:
+            return out
+        out.update(unknown)
+        return out
     
     def get_schemas(self) -> List[dict]:
         """获取所有工具的 schema"""
