@@ -12,8 +12,13 @@ ROOT = Path(__file__).resolve().parent.parent
 REALM = ROOT / "_history" / "REALM-Bench"
 for p in (str(ROOT), str(REALM)):
     if p not in sys.path: sys.path.insert(0, p)
-os.environ.setdefault("NO_PROXY", "api.deepseek.com,localhost,127.0.0.1")
-os.environ.setdefault("no_proxy", os.environ["NO_PROXY"])
+_no_proxy = os.environ.get("NO_PROXY", "")
+for _host in ("api.deepseek.com", "localhost", "127.0.0.1"):
+    if _host not in _no_proxy:
+        _no_proxy = f"{_no_proxy},{_host}".strip(",")
+os.environ["NO_PROXY"] = _no_proxy
+os.environ["no_proxy"] = _no_proxy
+os.environ.setdefault("LLM_TIMEOUT", "240")
 os.environ.setdefault("SOLAR_DISABLE_REDIS", "1")
 os.environ.setdefault("LANGFUSE_TRACING_ENABLED", "false")
 
@@ -174,6 +179,7 @@ def start_solar(arm):
         "SOLAR_DISABLE_SELFHEAL": "1", "SOLAR_DISABLE_MCP_BROKER": "1", "SOLAR_DISABLE_ENGINEER_MCP": "1",
         "SOLAR_DISABLE_REDIS": "1", "SOLAR_DISABLE_JUDGE_SCORING": "1", "SOLAR_DISABLE_JUDGE_WORKER": "1",
         "LANGFUSE_TRACING_ENABLED": "false", "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",
+        "LLM_TIMEOUT": "240",
     })
     log = open(ROOT / "_history" / f"realm_{arm}.log", "w", encoding="utf-8")
     proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "analyst.api:app", "--host", "127.0.0.1", "--port", "7864", "--log-level", "warning"],
@@ -226,7 +232,7 @@ def main():
                 t0 = time.time()
                 try:
                     res = http_json("POST", "http://127.0.0.1:7864/api/task",
-                                    {"instruction": instr, "input_files": [], "task_id": task_id, "user_id": f"realm_{arm}"}, timeout=240)
+                                    {"instruction": instr, "input_files": [], "task_id": task_id, "user_id": f"realm_{arm}"}, timeout=420)
                     ans = str(res.get("message") or res.get("error") or "")
                 except Exception as e:
                     res = {"status": "error", "error": str(e)}; ans = str(e)
