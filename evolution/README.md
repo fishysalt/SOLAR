@@ -24,20 +24,7 @@ python -m evolution.runner --arms evolve --rounds 1 --only basic_calc,gap_read_t
 
 # 完整两臂两轮量化
 python -m evolution.runner --arms baseline,evolve --rounds 2 --run-id full_v1
-
-# Phase 1：60 任务/轮（basic_tool 36 + capability_gap 12 + heldout 6 + task_chain 6）
-python -m evolution.runner --list-tasks
-
-# 按类别分层小样本 smoke（控制 token 成本）
-python -m evolution.runner --arms baseline,evolve --rounds 1 --limit 8 --run-id smoke_phase1
 ```
-
-## Phase 1 成本与隔离
-
-- 任务全部使用本地确定性工具（calculator/text_stats/sorted_words/text_transform、文件读写与任务链），不调用真实外部业务 API。
-- runner 对所有实验臂统一禁用付费外部 MCP/Broker（`SOLAR_DISABLE_MCP_BROKER=1`, `SOLAR_DISABLE_ENGINEER_MCP=1`）、LingDT 评分/Judge worker、自动代码补丁，仅消耗 DeepSeek token。
-- `baseline` 额外设置 `SOLAR_DISABLE_SELFHEAL=1` 关闭失败自愈；`evolve` 开启 Engineer 自愈、经验/工具固化。
-- runner 会在实验前备份 `shared/tools/generated/`，结束后原样恢复，避免影响生产已生成工具。
 
 ## 环境变量
 
