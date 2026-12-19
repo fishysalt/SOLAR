@@ -3,7 +3,7 @@
 # ⚠️ 必须在所有导入之前加载 .env（override=True），确保子 agent 使用自己的 LiteFuse key
 from dotenv import load_dotenv
 from pathlib import Path
-load_dotenv(dotenv_path=Path(__file__).parent / ".env", override=True)
+load_dotenv(dotenv_path=Path(__file__).parent / ".env", override=False)
 
 """Creator Agent HTTP API - 供 Conductor 调用"""
 
