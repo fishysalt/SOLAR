@@ -70,7 +70,8 @@ def _replay_tool(tool_name: str, args: Dict[str, Any], timeout: int = 20) -> Dic
         return {"ok": False, "returncode": proc.returncode, "stderr": proc.stderr[-1000:]}
     output = proc.stdout.split("__RESULT__", 1)[1].strip()
     bad = re.match(r"^\s*(error\b|❌|not found\b|missing\b|文件不存在|拒绝访问|failed\b)", output, re.I)
-    return {"ok": bool(output) and not bad, "output": output[:1000]}
+    placeholder = output.strip().lower() in ("", "none", "null", "undefined")
+    return {"ok": bool(output) and not placeholder and not bad, "output": output[:1000]}
 
 
 def verify_and_register_local_tool(

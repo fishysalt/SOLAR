@@ -105,6 +105,9 @@ def _smoke_test(module_path: Path, test_args: Dict[str, Any], timeout: int = 20)
         output = ""
         if "__RESULT__" in proc.stdout:
             output = proc.stdout.split("__RESULT__", 1)[1].strip()
+        if ok and output.strip().lower() in ("", "none", "null", "undefined"):
+            ok = False
+            output = f"工具必须返回非空字符串结果，实际为: {output!r}"
         return {
             "ok": ok,
             "output": output[:1000],
