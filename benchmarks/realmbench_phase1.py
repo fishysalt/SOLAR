@@ -19,17 +19,32 @@ for _host in ("api.deepseek.com", "localhost", "127.0.0.1"):
 os.environ["NO_PROXY"] = _no_proxy
 os.environ["no_proxy"] = _no_proxy
 os.environ.setdefault("LLM_TIMEOUT", "240")
+os.environ["DEEPSEEK_MODEL"] = os.environ.get("REALM_MODEL", "deepseek-chat")
 os.environ.setdefault("SOLAR_DISABLE_REDIS", "1")
 os.environ.setdefault("LANGFUSE_TRACING_ENABLED", "false")
 
 DB = "solar_realm_phase1"
 DATA_OUT = ROOT / "_history" / "realmbench_phase1_results.json"
 
-def get_task():
+def get_task(task_id="P11"):
     from evaluation.task_definitions import TASK_DEFINITIONS
-    return TASK_DEFINITIONS["P11"]
+    return TASK_DEFINITIONS[task_id]
 
 def prompt_for(task):
+    if task.task_id == "P1":
+        return """你是校园参观路线规划器。请为以下任务给出完整可行计划。
+资源：地点 library, cafeteria, gym, student_center；起点和终点均为 entrance（时间0开始）。
+必须访问全部4个地点（可各访问一次，顺序自定）；时间窗：library 9-12、cafeteria 11-14、gym 15-18（开始/结束需在窗口内）。
+地点间旅行时间：entrance↔任意地点=5；library↔cafeteria=10；cafeteria↔gym=15；其余任意两点=5。全程含返回entrance不超过180。
+只返回严格 JSON 对象，schedule 数组每项字段为 location(字符串)、start_time(数字)、end_time(数字)，必须写出4个地点的完整数值计划，不得输出...占位符；另含 summary 字符串。
+示例单个对象：{"location":"library","start_time":9,"end_time":12}"""
+    if task.task_id == "P2":
+        return """你是多组校园参观调度器。请生成完整调度计划。
+游客组：group1(size=12, preferred_time=10), group2(size=8, preferred_time=11)。
+向导可用时间：guide1 9-17, guide2 10-16, guide3 9-17（任务时间范围9-17）。每组必须由1名向导接待一次，每组游览时长不超过90分钟，
+向导时间不能重叠；每组人数不超过15；尽量让开始时间不晚于 preferred_time+30。
+只返回严格 JSON 对象，schedule 数组每项字段为 group(字符串如group1)、guide(字符串如guide1)、start_time(数字)、end_time(数字)、group_size(数字)，必须完整写出所有组，不得输出...占位符；另含 summary 字符串。
+示例单个对象：{"group":"group1","guide":"guide1","start_time":10,"end_time":60,"group_size":12}"""
     r = task.resources
     pt = r["processing_times"]
     rows = "\n".join(f"  job{j+1}: 机器1={row[0]}, 机器2={row[1]}, 机器3={row[2]}" for j, row in enumerate(pt))
@@ -126,6 +141,10 @@ def validate_jssp(schedule, task):
         "satisfied_constraints": satisfied,
     }
 
+def validate_any(task, sched):
+    from benchmarks.realm_validators import validate
+    return validate(task.task_id, sched, task)
+
 def score_validation(val, task):
     from evaluation.metrics import PlanningQualityMetrics, PlanningOptimalityMetrics
     pq, po = PlanningQualityMetrics(), PlanningOptimalityMetrics()
@@ -207,43 +226,57 @@ def stop_solar(proc, base, ws):
     shutil.rmtree(ws, ignore_errors=True)
 
 def main():
-    task = get_task(); prompt = prompt_for(task)
-    out = {"benchmark": "REALM-Bench P11 JSSP (subset)", "arms": {}, "validator": {
-        "rules": ["每作业按机器1→2→3顺序加工且时长等于 processing_times", "同机不重叠", "makespan<=100",
-                  "achieved_goals 由 schedule 独立校验推导，不采信模型自报"]}}
-    # Vanilla: 2 rounds direct LLM
-    for arm in ("vanilla",):
+    task_ids = [x.strip() for x in os.environ.get("REALM_TASKS", "P11,P1,P2").split(",") if x.strip()]
+    rounds_n = int(os.environ.get("REALM_ROUNDS", "2"))
+    out = {"benchmark": "REALM-Bench capability subset", "tasks": task_ids, "rounds": rounds_n,
+           "model": os.environ.get("DEEPSEEK_MODEL"), "arms": {}, "validator": {
+               "rules": ["P11: 作业工序/时长/同机不重叠/顺序/deadline",
+                         "P1: 访问全部地点/时间窗/旅行时间/总时长<=180",
+                         "P2: 全部组/向导可用时间/不重叠/人数<=15/单次<=90",
+                         "achieved_goals/satisfied_constraints 由 schedule 独立推导，不采信模型自报"]}}
+    def run_one(arm, task, rnd, runner):
+        t0 = time.time()
+        ans = runner(task, rnd)
+        sched = parse_schedule(ans)
+        val = validate_any(task, sched)
+        sc = score_validation(val, task)
+        row = {"arm": arm, "round": rnd, "task": task.task_id, "instruction": prompt_for(task),
+               "answer": ans[:3500], "schedule": sched, "validation": val, "score": sc,
+               "elapsed_s": round(time.time()-t0, 2)}
+        print(f"[{arm}] r{rnd} {task.task_id} valid={val['valid']} makespan={val['makespan']} "
+              f"goal={sc['goal_satisfaction_rate']} cons={sc['constraint_satisfaction_rate']} errs={val['errors'][:2]}", flush=True)
+        return row
+    def direct_runner(task, rnd):
+        ans, _tok = direct_llm([{"role": "system", "content": "你是规划专家，只输出严格 JSON。"},
+                                {"role": "user", "content": prompt_for(task)}])
+        return ans
+    rows_by_arm = {}
+    for arm in ("vanilla", "solar_noevo", "solar_full"):
         rows = []
-        for rnd in (1, 2):
-            ans, tok = direct_llm([{"role": "system", "content": "你是规划专家，只输出严格 JSON。"},
-                                   {"role": "user", "content": prompt}])
-            sched = parse_schedule(ans); val = validate_jssp(sched, task); sc = score_validation(val, task)
-            rows.append({"round": rnd, "answer": ans[:3000], "schedule": sched, "validation": val, "score": sc, "tokens": tok})
-            print(f"[{arm}] r{rnd} valid={val['valid']} makespan={val['makespan']} goal={sc['goal_satisfaction_rate']} cons={sc['constraint_satisfaction_rate']}", flush=True)
-        out["arms"][arm] = {"rounds": rows, "summary": _summarize(rows)}
-    # Solar NoEvo & Full
-    for arm in ("solar_noevo", "solar_full"):
-        proc, cfg, base, ws = start_solar(arm)
-        try:
-            rows = []
-            for rnd in (1, 2):
-                task_id = f"realm_{arm}_r{rnd}_{int(time.time())}"
-                instr = prompt + "\n请调用 calculator 工具做一次核算，然后由 reply 直接返回完整严格 JSON 计划（不要输出 ... 占位符）。"
-                t0 = time.time()
-                try:
-                    res = http_json("POST", "http://127.0.0.1:7864/api/task",
-                                    {"instruction": instr, "input_files": [], "task_id": task_id, "user_id": f"realm_{arm}"}, timeout=420)
-                    ans = str(res.get("message") or res.get("error") or "")
-                except Exception as e:
-                    res = {"status": "error", "error": str(e)}; ans = str(e)
-                sched = parse_schedule(ans); val = validate_jssp(sched, task); sc = score_validation(val, task)
-                rows.append({"round": rnd, "task_id": task_id, "elapsed_s": round(time.time()-t0, 2),
-                             "status": res.get("status"), "answer": ans[:3000], "schedule": sched,
-                             "validation": val, "score": sc})
-                print(f"[{arm}] r{rnd} valid={val['valid']} makespan={val['makespan']} goal={sc['goal_satisfaction_rate']} cons={sc['constraint_satisfaction_rate']} elapsed={rows[-1]['elapsed_s']}", flush=True)
-            out["arms"][arm] = {"rounds": rows, "summary": _summarize(rows)}
-        finally:
-            stop_solar(proc, base, ws)
+        if arm == "vanilla":
+            for rnd in range(1, rounds_n + 1):
+                for tid in task_ids:
+                    task = get_task(tid); rows.append(run_one(arm, task, rnd, direct_runner))
+        else:
+            proc, cfg, base, ws = start_solar(arm)
+            try:
+                def solar_runner(task, rnd):
+                    task_id = f"realm_{arm}_{task.task_id}_r{rnd}_{int(time.time())}"
+                    instr = prompt_for(task) + "\n请调用 calculator 工具做一次核算，然后由 reply 直接返回完整严格 JSON 计划（不要输出 ... 占位符）。"
+                    try:
+                        res = http_json("POST", "http://127.0.0.1:7864/api/task",
+                                        {"instruction": instr, "input_files": [], "task_id": task_id, "user_id": f"realm_{arm}"}, timeout=180)
+                        return str(res.get("message") or res.get("error") or "")
+                    except Exception as e:
+                        return f"ERROR: {type(e).__name__}: {e}"
+                for rnd in range(1, rounds_n + 1):
+                    for tid in task_ids:
+                        task = get_task(tid); rows.append(run_one(arm, task, rnd, solar_runner))
+            finally:
+                stop_solar(proc, base, ws)
+        rows_by_arm[arm] = rows
+        out["arms"][arm] = {"rows": rows, "summary": _summarize(rows),
+                            "by_task": {tid: _summarize([r for r in rows if r["task"] == tid]) for tid in task_ids}}
     DATA_OUT.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({a: v["summary"] for a, v in out["arms"].items()}, ensure_ascii=False, indent=2))
 
@@ -253,7 +286,7 @@ def _summarize(rows):
             "valid_rate": round(sum(1 for r in rows if r["validation"]["valid"]) / n, 3) if n else 0,
             "avg_goal": round(sum(r["score"]["goal_satisfaction_rate"] for r in rows) / n, 2) if n else 0,
             "avg_constraint": round(sum(r["score"]["constraint_satisfaction_rate"] for r in rows) / n, 2) if n else 0,
-            "avg_makespan": round(sum(r["score"]["makespan"] for r in rows) / n, 2) if n else 0}
+             "avg_makespan": round(sum(r["score"]["makespan"] for r in rows) / n, 2) if n else 0}
 
 if __name__ == "__main__":
     main()
