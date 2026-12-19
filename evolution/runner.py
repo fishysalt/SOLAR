@@ -360,6 +360,34 @@ def _write_error_for_task(error_dir: Path, agent: str, task_id: str, instruction
     return _runner_record_error(error_dir, agent, task_id, instruction, "output_mismatch", message, auto_dispatch=False)
 
 
+def _assert_no_paid_tools(cfg: Dict[str, Any]) -> List[str]:
+    """安全闸门：实验隔离库中不允许出现视频/图片生成或外部付费 MCP 工具。"""
+    banned_keys = ("modelstudio", "video", "image", "wanx", "wan26", "mcp_market",
+                   "amap_", "weather_query", "dashscope", "cos_", "tencent")
+    found: List[str] = []
+    try:
+        conn = _db_conn(cfg)
+        try:
+            cur = conn.cursor()
+            for table in ("builtin_agent_tools", "mcp_agent_tools"):
+                try:
+                    cur.execute(f"SELECT agent_name, tool_name FROM `{table}` WHERE is_available=1")
+                    for row in cur.fetchall():
+                        tn = str(row.get("tool_name") or "").lower()
+                        if any(k in tn for k in banned_keys):
+                            found.append(f"{table}:{row.get('agent_name')}:{tn}")
+                except Exception:
+                    pass
+            cur.close()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    if found:
+        raise RuntimeError(f"检测到实验禁用工具（可能产生外部费用）: {found[:10]}")
+    return found
+
+
 def _task_tokens(cfg: Dict[str, Any], task_id: str) -> int:
     try:
         conn = _db_conn(cfg)
@@ -461,9 +489,11 @@ def run_arm(
     results: List[Dict[str, Any]] = []
     try:
         services.start()
+        _assert_no_paid_tools(cfg)
         for round_idx in range(1, rounds + 1):
             tasks = sample_tasks(make_tasks(workspace, round_idx, only=only), limit)
             prepare_workspace(workspace, tasks)
+            _assert_no_paid_tools(cfg)
             print(f"[runner] arm={arm} round={round_idx} tasks={len(tasks)}")
             for task in tasks:
                 instr = render_instruction(task)
