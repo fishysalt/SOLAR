@@ -39,11 +39,9 @@ def prompt_for(task):
 约束：
 {cons}
 
-请只返回严格 JSON，格式：
-{{"schedule":[
-  {{"job":1,"machine":1,"start_time":0,"end_time":2}},
-  ...（共15条，覆盖5个作业×3台机器）
-],"summary":"简短说明"}}
+请只返回严格 JSON 对象，包含 schedule 数组，schedule 必须**实际写出 15 个完整数字对象**（5个作业×3台机器），
+每个对象字段为 job(整数1-5)、machine(整数1-3)、start_time(数字)、end_time(数字)；不得输出“...”、省略号或模板占位符。
+单个对象示例：{{"job":1,"machine":1,"start_time":0,"end_time":2}}。另含 "summary" 字段简短说明。
 要求 start_time/end_time 为数字（分钟）；同一台机器上工序不能重叠；同一作业下一道工序开始时间不能早于上一道结束；尽量减小 makespan。"""
 
 def parse_schedule(text):
@@ -134,12 +132,22 @@ def score_validation(val, task):
     return {"goal_satisfaction_rate": goal, "makespan": mk,
             "constraint_satisfaction_rate": csr, "valid": bool(val["valid"])}
 
-def direct_llm(messages, max_tokens=1500):
+def direct_llm(messages, max_tokens=12000):
     from evolution.baselines import _make_client
     client, cfg = _make_client()
-    r = client.chat.completions.create(model=cfg.model, messages=messages, temperature=0.0, max_tokens=max_tokens)
-    usage = getattr(r, "usage", None)
-    return (r.choices[0].message.content or "").strip(), int(getattr(usage, "total_tokens", 0) or 0)
+    total = 0
+    for attempt in range(2):
+        r = client.chat.completions.create(model=cfg.model, messages=messages, temperature=0.0,
+                                           max_tokens=max_tokens if attempt == 0 else 16000)
+        usage = getattr(r, "usage", None)
+        total += int(getattr(usage, "total_tokens", 0) or 0)
+        content = (r.choices[0].message.content or "").strip()
+        finish = getattr(r.choices[0], "finish_reason", "")
+        if content:
+            return content, total
+        if finish != "length":
+            break
+    return "", total
 
 def http_json(method, url, payload=None, timeout=180):
     data = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8") if payload is not None else None
@@ -214,7 +222,7 @@ def main():
             rows = []
             for rnd in (1, 2):
                 task_id = f"realm_{arm}_r{rnd}_{int(time.time())}"
-                instr = prompt + "\n调用 calculator 工具做一次核算后，再由 reply 返回上述严格 JSON 计划。"
+                instr = prompt + "\n请调用 calculator 工具做一次核算，然后由 reply 直接返回完整严格 JSON 计划（不要输出 ... 占位符）。"
                 t0 = time.time()
                 try:
                     res = http_json("POST", "http://127.0.0.1:7864/api/task",
