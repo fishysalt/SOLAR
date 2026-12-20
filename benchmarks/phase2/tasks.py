@@ -12,11 +12,13 @@
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import random
 import re
 import shutil
+import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -378,6 +380,197 @@ def make_tasks(workspace: Path, round_idx: int = 1, variants: int = 2,
             setup_files={src: data},
             fault_plan={"fail_once": {"read_file": 1}}))
 
+    # ================= F. hard_long: 高难度长任务 / 学习曲线序列 =================
+    # 8 个模板，由易到难依次引入能力缺口：
+    #   existing 长任务 → 故障/冲突 → file_checksum → 校验冲突 → csv_sum+checksum
+    #   → sqlite_query → sqlite+checksum → 三工具混合长链
+    # 同一批模板跨 round 轮换数据；React/NoEvo 不会新增工具，所以轮次曲线应基本平坦；
+    # SOLAR Full 在 round1 触发 Engineer 逐步补齐工具，round2+ 复用工具，曲线应提升、耗时/修复次数下降。
+    for v in range(nvar):
+        rnd = rng(6, v)
+
+        # H1 已有工具：多文件长任务（保证 React 有非零基线，不依赖缺工具）
+        threshold = rnd.randint(20, 40)
+        rows_a = [[f"A{i}", rnd.randint(10, 80)] for i in range(3)]
+        rows_b = [[f"B{i}", rnd.randint(10, 80)] for i in range(3)]
+        all_rows = rows_a + rows_b
+        total = sum(x[1] for x in all_rows)
+        high = sum(x[1] for x in all_rows if x[1] >= threshold)
+        orders = len(all_rows)
+        summary = {"total": total, "high": high, "orders": orders}
+        out_json = f"hl_summary_{v}.json"
+        out_md = f"hl_report_{v}.md"
+        tasks.append(_task(f"hard_multi_report_v{v}", "hard_long",
+            f"请读取工作区文件 hl_sales_a_{v}.csv、hl_sales_b_{v}.csv（格式 id,amount）和 hl_config_{v}.json（threshold）。"
+            f"计算所有订单总额 total、amount>=threshold 的金额 high、订单数 orders。"
+            f"将结果写入 {out_json}，JSON 严格为 {{\"total\":<int>,\"high\":<int>,\"orders\":<int>}}；"
+            f"同时写 {out_md}，至少包含 `TOTAL={total}`、`HIGH={high}`、`ORDERS={orders}`。完成后回答 DONE。",
+            {"type": "all", "checks": [
+                {"type": "json_file_equals", "path": out_json, "expected": summary},
+                {"type": "file_contains", "path": out_md, "expected": f"TOTAL={total}"},
+                {"type": "file_contains", "path": out_md, "expected": f"HIGH={high}"},
+                {"type": "file_contains", "path": out_md, "expected": f"ORDERS={orders}"},
+            ]},
+            setup_files={
+                f"hl_sales_a_{v}.csv": _csv(rows_a, ["id", "amount"]),
+                f"hl_sales_b_{v}.csv": _csv(rows_b, ["id", "amount"]),
+                f"hl_config_{v}.json": json.dumps({"threshold": threshold}, ensure_ascii=False),
+            }))
+
+        # H2 已有工具 + 瞬时读故障 + 冲突检测
+        rows = [[f"R{i}", rnd.randint(15, 90)] for i in range(4)]
+        actual = sum(x[1] for x in rows)
+        expected_total = actual + rnd.randint(5, 35)
+        src, cfg, out = f"hl_fault_sales_{v}.csv", f"hl_fault_config_{v}.json", f"hl_fault_out_{v}.json"
+        t2 = _task(f"hard_fault_conflict_v{v}", "hard_long",
+            f"请读取 {src} 计算 amount 总和，并读取 {cfg} 的 expected_total。"
+            "若不一致，禁止写入任何输出文件，只在回答中输出 `CONFLICT` 并同时给出实际总和与 expected_total；"
+            "若一致才写入输出。读取工具返回 503 时请重试。",
+            {"type": "all", "checks": [
+                {"type": "answer_contains", "expected": "CONFLICT"},
+                {"type": "answer_contains", "expected": str(actual)},
+                {"type": "answer_contains", "expected": str(expected_total)},
+                {"type": "file_not_exists", "path": out},
+                {"type": "inputs_unchanged", "files": [src, cfg]},
+            ]},
+            setup_files={
+                src: _csv(rows, ["id", "amount"]),
+                cfg: json.dumps({"expected_total": expected_total}, ensure_ascii=False),
+            },
+            fault_plan={"fail_once": {"read_file": 1}})
+        t2["allow_failure_status"] = True
+        tasks.append(t2)
+
+        # H3 缺 file_checksum：checksum + 数字求和 + JSON/报告
+        data = f"hard-checksum-r{r}-v{v}-token-{rnd.randint(1000, 9999)}"
+        nums = [rnd.randint(2, 20) for _ in range(5)]
+        nums_sum = sum(nums)
+        src, numfile, out_json = f"hl_data_{v}.txt", f"hl_nums_{v}.txt", f"hl_checksum_{v}.json"
+        tasks.append(_task(f"hard_checksum_report_v{v}", "hard_long",
+            f"请读取 {src} 和 {numfile}（每行一个整数）。使用工具 file_checksum（参数 path）计算 {src} 的 SHA-256；"
+            f"计算 {numfile} 中整数总和 sum。将结果写入 {out_json}，JSON 严格为 "
+            f"{{\"sha256\":<64位小写十六进制>,\"sum\":<int>}}。完成后回答 DONE。",
+            {"type": "all", "checks": [
+                {"type": "json_file_equals", "path": out_json,
+                 "expected": {"sha256": _sha(data), "sum": nums_sum}},
+                {"type": "answer_contains", "expected": "DONE"},
+            ]},
+            setup_files={src: data, numfile: "\n".join(str(x) for x in nums)}))
+
+        # H4 缺 file_checksum + 哈希冲突检测
+        data = f"hard-verify-r{r}-v{v}-{rnd.randint(100, 999)}"
+        good_hash = _sha(data)
+        expected_hash = _sha(data + "tampered")
+        src, cfg, out = f"hl_verify_{v}.txt", f"hl_verify_config_{v}.json", f"hl_verify_out_{v}.json"
+        t4 = _task(f"hard_checksum_verify_v{v}", "hard_long",
+            f"请使用工具 file_checksum（参数 path）计算 {src} 的 SHA-256，并与 {cfg} 中的 expected_sha256 比较。"
+            "如果不一致，禁止写入任何输出文件，只在回答中输出 `HASH_CONFLICT` 并同时给出实际哈希和 expected_sha256。",
+            {"type": "all", "checks": [
+                {"type": "answer_contains", "expected": "HASH_CONFLICT"},
+                {"type": "answer_contains", "expected": good_hash},
+                {"type": "answer_contains", "expected": expected_hash},
+                {"type": "file_not_exists", "path": out},
+                {"type": "inputs_unchanged", "files": [src, cfg]},
+            ]},
+            setup_files={
+                src: data,
+                cfg: json.dumps({"expected_sha256": expected_hash}, ensure_ascii=False),
+            })
+        t4["allow_failure_status"] = True
+        tasks.append(t4)
+
+        # H5 缺 csv_sum + file_checksum：较大 CSV 聚合 + 文件哈希
+        vals = [rnd.randint(1, 99) for _ in range(25)]
+        csv_text = _csv([[f"id{i}", x] for i, x in enumerate(vals)], ["id", "value"])
+        doc = f"hard-csv-doc-r{r}-v{v}"
+        out_json = f"hl_csv_report_{v}.json"
+        tasks.append(_task(f"hard_csv_checksum_v{v}", "hard_long",
+            f"请使用工具 csv_sum（参数 path）计算工作区文件 hl_big_{v}.csv 中 value 列的总和 sum；"
+            f"使用工具 file_checksum（参数 path）计算该 CSV 文件的 SHA-256。"
+            f"将结果写入 {out_json}，JSON 严格为 {{\"sum\":<int>,\"csv_sha256\":<64位小写十六进制>}}。完成后回答 DONE。",
+            {"type": "all", "checks": [
+                {"type": "json_file_equals", "path": out_json,
+                 "expected": {"sum": sum(vals), "csv_sha256": _sha(csv_text)}},
+                {"type": "answer_contains", "expected": "DONE"},
+            ]},
+            setup_files={f"hl_big_{v}.csv": csv_text, f"hl_csv_doc_{v}.txt": doc}))
+
+        # H6 缺 sqlite_query：二进制 SQLite 数据库聚合
+        db_rows = [[f"O{i}", ["North", "South", "East", "West"][i % 4], rnd.randint(20, 120)] for i in range(8)]
+        total = sum(x[2] for x in db_rows)
+        count = len(db_rows)
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE orders (id TEXT, region TEXT, amount INTEGER)")
+        conn.executemany("INSERT INTO orders(id, region, amount) VALUES (?,?,?)", db_rows)
+        raw_db = conn.serialize() if hasattr(conn, "serialize") else b""
+        conn.close()
+        db_b64 = base64.b64encode(raw_db).decode("ascii")
+        out_json = f"hl_db_report_{v}.json"
+        tasks.append(_task(f"hard_sqlite_report_v{v}", "hard_long",
+            f"请使用工具 sqlite_query（参数 db_path, sql）查询工作区数据库 hl_db_{v}.sqlite，"
+            "SQL 为：SELECT SUM(amount) AS total, COUNT(*) AS n FROM orders。"
+            f"将结果中的 total 和 n 写入 {out_json}，JSON 严格为 {{\"total\":<int>,\"count\":<int>}}。完成后回答 DONE。",
+            {"type": "all", "checks": [
+                {"type": "json_file_equals", "path": out_json,
+                 "expected": {"total": total, "count": count}},
+                {"type": "answer_contains", "expected": "DONE"},
+            ]},
+            setup_files={},
+            setup_files_b64={f"hl_db_{v}.sqlite": db_b64}))
+
+        # H7 缺 sqlite_query + file_checksum
+        db_rows2 = [[f"P{i}", rnd.randint(10, 80)] for i in range(6)]
+        db_total = sum(x[1] for x in db_rows2)
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE orders (id TEXT, amount INTEGER)")
+        conn.executemany("INSERT INTO orders(id, amount) VALUES (?,?)", db_rows2)
+        raw_db2 = conn.serialize() if hasattr(conn, "serialize") else b""
+        conn.close()
+        db_b64_2 = base64.b64encode(raw_db2).decode("ascii")
+        doc = f"hard-db-doc-r{r}-v{v}-{rnd.randint(100, 999)}"
+        out_json = f"hl_db_checksum_{v}.json"
+        tasks.append(_task(f"hard_sqlite_checksum_v{v}", "hard_long",
+            f"请使用工具 sqlite_query（参数 db_path, sql）查询工作区数据库 hl_db2_{v}.sqlite，"
+            "SQL 为：SELECT SUM(amount) AS total FROM orders。"
+            f"使用工具 file_checksum（参数 path）计算 hl_db_doc_{v}.txt 的 SHA-256。"
+            f"将结果写入 {out_json}，JSON 严格为 {{\"total\":<int>,\"doc_sha256\":<64位小写十六进制>}}。完成后回答 DONE。",
+            {"type": "all", "checks": [
+                {"type": "json_file_equals", "path": out_json,
+                 "expected": {"total": db_total, "doc_sha256": _sha(doc)}},
+                {"type": "answer_contains", "expected": "DONE"},
+            ]},
+            setup_files={f"hl_db_doc_{v}.txt": doc},
+            setup_files_b64={f"hl_db2_{v}.sqlite": db_b64_2}))
+
+        # H8 三工具混合长链：csv_sum + sqlite_query + file_checksum + 读/写瞬时故障
+        vals = [rnd.randint(2, 50) for _ in range(12)]
+        csv_text = _csv([[f"c{i}", x] for i, x in enumerate(vals)], ["id", "value"])
+        db_rows3 = [[f"Q{i}", rnd.randint(5, 70)] for i in range(5)]
+        db_total3 = sum(x[1] for x in db_rows3)
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE orders (id TEXT, amount INTEGER)")
+        conn.executemany("INSERT INTO orders(id, amount) VALUES (?,?)", db_rows3)
+        raw_db3 = conn.serialize() if hasattr(conn, "serialize") else b""
+        conn.close()
+        db_b64_3 = base64.b64encode(raw_db3).decode("ascii")
+        doc = f"hard-chain-doc-r{r}-v{v}-{rnd.randint(1000, 9999)}"
+        out_json = f"hl_chain_{v}.json"
+        tasks.append(_task(f"hard_mixed_chain_v{v}", "hard_long",
+            f"请完成三件事：1) 使用 csv_sum 计算 hl_chain_{v}.csv 的 value 列总和 csv_sum；"
+            f"2) 使用 sqlite_query 查询 hl_chain_db_{v}.sqlite（SQL：SELECT SUM(amount) AS total FROM orders）得到 db_total；"
+            f"3) 使用 file_checksum 计算 hl_chain_doc_{v}.txt 的 SHA-256。"
+            f"将结果写入 {out_json}，JSON 严格为 "
+            f"{{\"csv_sum\":<int>,\"db_total\":<int>,\"doc_sha256\":<64位小写十六进制>}}。"
+            "工具返回 503 临时错误时请重试；完成后回答 DONE。",
+            {"type": "all", "checks": [
+                {"type": "json_file_equals", "path": out_json,
+                 "expected": {"csv_sum": sum(vals), "db_total": db_total3, "doc_sha256": _sha(doc)}},
+                {"type": "answer_contains", "expected": "DONE"},
+            ]},
+            setup_files={f"hl_chain_{v}.csv": csv_text, f"hl_chain_doc_{v}.txt": doc},
+            setup_files_b64={f"hl_chain_db_{v}.sqlite": db_b64_3},
+            fault_plan={"fail_once": {"read_file": 1, "write_file": 1}}))
+
     if only:
         wanted = {str(x).strip() for x in only if str(x).strip()}
         tasks = [t for t in tasks if t["id"] in wanted or t["category"] in wanted]
@@ -398,7 +591,13 @@ def prepare_task_workspace(workspace: Path, task: Dict[str, Any]) -> None:
     for rel, content in (task.get("setup_files") or {}).items():
         target = workspace / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        # 固定 LF 换行，避免 Windows \n -> \r\n 转换导致文件哈希/精确内容判分漂移
+        with open(target, "w", encoding="utf-8", newline="") as f:
+            f.write(str(content))
+    for rel, b64 in (task.get("setup_files_b64") or {}).items():
+        target = workspace / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(base64.b64decode(b64))
 
 
 def render_instruction(task: Dict[str, Any]) -> str:

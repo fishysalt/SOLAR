@@ -154,7 +154,8 @@ def write_file(path: str, content: str) -> str:
         root = _workspace()
         target = _safe_path(str(path), root)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(str(content), encoding="utf-8")
+        with open(target, "w", encoding="utf-8", newline="") as f:
+            f.write(str(content))
         return f"OK: wrote {path} ({len(str(content))} chars)"
     except Exception as e:
         return f"Error: {e}"

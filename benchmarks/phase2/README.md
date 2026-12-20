@@ -14,8 +14,10 @@
 | `fault_injection` | 5 | 瞬时 503（读/写）、连续两次 503、缺 `file_checksum`、缺 `csv_sum` |
 | `error_conflict` | 5 | 数据与配置冲突、缺失文件、非法 JSON、持续写失败、互相矛盾的要求 |
 | `mixed_task` | 2 | 长任务 + 故障/缺工具/冲突混合 |
+| `hard_long` | 8 | 高难度长任务学习曲线：多文件/故障/冲突/校验/CSV/SQLite/三工具混合 |
 
-每次运行 `variants=1` 为 21 题，`variants=2` 为 42 题，`variants=4` 为 84 题，`variants=8` 为 168 题；可通过 CLI 扩大。
+每次运行（全类别）`variants=1` 为 29 题，`variants=2` 为 58 题，`variants=4` 为 116 题；
+`--only hard_long` 时为 8 题/变体（`variants=2` 即 16 题/轮）。可通过 CLI 扩大。
 
 ## 2. 实验臂
 
@@ -65,6 +67,34 @@ python -m benchmarks.phase2.runner \
   --model qwen2.5:7b --base-url http://127.0.0.1:11434/v1 --api-key ollama \
   --run-id phase2_pilot
 ```
+
+### 6.1 高难度长任务学习曲线（可复用）
+
+`hard_long` 的 8 个模板由易到难引入能力缺口：
+`hard_multi_report`、`hard_fault_conflict`（仅初始工具）→ `hard_checksum_report`、
+`hard_checksum_verify`（缺 `file_checksum`）→ `hard_csv_checksum`（缺 `csv_sum`+`file_checksum`）
+→ `hard_sqlite_report`、`hard_sqlite_checksum`（缺 `sqlite_query`）→ `hard_mixed_chain`（三工具+故障）。
+
+```bash
+python -m benchmarks.phase2.runner \
+  --arms vanilla,react,baseline,evolve \
+  --rounds 4 --variants 2 --only hard_long --window-size 8 \
+  --provider deepseek --model deepseek-chat --base-url https://api.deepseek.com \
+  --run-id phase2_hard_long_learning_r4v2
+```
+
+- `--rounds N`：同一批模板轮换数据重复 N 轮；React/NoEvo 无工具/经验沉淀，曲线应基本平坦；
+  SOLAR Full 在 round1 由 Engineer 逐步补齐 `file_checksum`/`csv_sum`/`sqlite_query`，后续轮复用，曲线应提升；
+- `--window-size K`：报告按执行顺序切窗口，输出每个窗口通过率、耗时、tokens；
+- `report.md` 自动包含「学习曲线与任务量分析」：每臂每轮通过率/耗时/tokens，窗口序列，窗口首末差/波动。
+
+### 6.2 复用约定
+
+- 新增任务：在 `tasks.py` 的 `make_tasks` 中追加模板，必须提供唯一 `id`、`category`、`instruction`、`judge`、`setup_files`/`setup_files_b64`；
+- 新增评测臂：在 `runner.py` 中新增 `run_*_arm`，保持与现有臂同模型/同初始工具/同判分；
+- 新增故障：在 `fault_plan` 中使用 `fail_once`/`fail_always`，工具实现统一读 `SOLAR_PHASE2_FAULT_FILE`；
+- 所有测试：`python -m unittest tests.test_phase2_benchmark -v`；
+- 结果目录 `evolution_runs/<run_id>/` 内含 `results.json`、`results.jsonl`、`report.md`、每臂 `task_artifacts/`（逐题快照）与 `task_artifacts` 哈希，可直接用于后续报告/回归。
 
 ## 7. 局限
 

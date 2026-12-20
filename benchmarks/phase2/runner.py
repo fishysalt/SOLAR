@@ -353,7 +353,49 @@ def summarize_phase2(all_results: List[Dict[str, Any]], rounds: int, meta: Dict[
             arm_sum["by_round"][str(rnd)] = {
                 "total": len(rr), "passed": p,
                 "success_rate": round(p / len(rr), 4) if rr else 0.0,
+                "avg_elapsed_s": round(sum(r["elapsed_s"] for r in rr) / len(rr), 2) if rr else 0.0,
+                "tokens": sum(int(r.get("tokens") or 0) for r in rr),
+                "fault_passed": sum(1 for r in rr if r.get("fault_plan") and r["passed"]),
+                "fault_tasks": sum(1 for r in rr if r.get("fault_plan")),
+                "tasks_with_repairs": sum(1 for r in rr if r.get("repairs")),
+                "fixed_repairs": sum(1 for r in rr for x in (r.get("repairs") or [])
+                                     if x.get("status") in ("fixed", "success")),
+                "unaided_passed": sum(1 for r in rr if r["passed"] and not r.get("repairs")),
+                "unaided_success_rate": round(
+                    sum(1 for r in rr if r["passed"] and not r.get("repairs")) / len(rr), 4
+                ) if rr else 0.0,
             }
+        # 学习曲线/任务量分析：按任务执行顺序切窗口，看随累计任务量的成功率/耗时变化
+        block_size = max(1, int((meta or {}).get("window_size", 8) or 8))
+        # rows 保持执行顺序；仅按 round 稳定排序，避免 task_id 字典序打乱真实做题顺序
+        ordered = sorted(rows, key=lambda r: r["round"])
+        windows = []
+        for i in range(0, len(ordered), block_size):
+            block = ordered[i:i + block_size]
+            if not block:
+                continue
+            p = sum(1 for r in block if r["passed"])
+            windows.append({
+                "window": len(windows) + 1,
+                "start": i + 1, "end": i + len(block),
+                "total": len(block), "passed": p,
+                "success_rate": round(p / len(block), 4),
+                "avg_elapsed_s": round(sum(r["elapsed_s"] for r in block) / len(block), 2),
+                "tokens": sum(int(r.get("tokens") or 0) for r in block),
+                "unaided_passed": sum(1 for r in block if r["passed"] and not r.get("repairs")),
+                "unaided_success_rate": round(
+                    sum(1 for r in block if r["passed"] and not r.get("repairs")) / len(block), 4
+                ),
+            })
+        rates = [w["success_rate"] for w in windows]
+        round_rates = [v["success_rate"] for _, v in sorted(arm_sum["by_round"].items(), key=lambda x: int(x[0]))]
+        arm_sum["learning_curve"] = {
+            "window_size": block_size,
+            "windows": windows,
+            "window_first_last_delta_pp": round((rates[-1] - rates[0]) * 100, 1) if len(rates) >= 2 else 0.0,
+            "window_range_pp": round((max(rates) - min(rates)) * 100, 1) if rates else 0.0,
+            "round_first_last_delta_pp": round((round_rates[-1] - round_rates[0]) * 100, 1) if len(round_rates) >= 2 else 0.0,
+        }
         gen_tools = sorted({t for r in rows for t in (r.get("tools_after") or [])
                             if t not in PHASE2_INITIAL_TOOL_NAMES})
         arm_sum["generated_or_new_tools"] = gen_tools
@@ -420,14 +462,29 @@ def write_report(run_dir: Path, summary: Dict[str, Any], all_results: List[Dict[
         rr = ", ".join(f"r{r}: {x['passed']}/{x['total']} ({x['success_rate']*100:.1f}%)"
                        for r, x in s["by_round"].items())
         lines.append(f"- {arm}: {rr}")
-    lines += ["", "## 5. 逐任务明细", "",
+    lines += ["", "## 5. 学习曲线与任务量分析", ""]
+    lines.append("按执行顺序每窗口统计（窗口大小 = " + str(summary["arms"][next(iter(summary["arms"]))].get("learning_curve", {}).get("window_size", 8) if summary["arms"] else 8) + " 题）：")
+    lines.append("")
+    for arm, s in summary["arms"].items():
+        lc = s.get("learning_curve", {})
+        rounds = s.get("by_round", {})
+        round_txt = "; ".join(
+            f"r{k}: {v['passed']}/{v['total']} ({v['success_rate']*100:.1f}%, 无修复通过 {v.get('unaided_passed','-')}/{v['total']}，"
+            f"需修复任务 {v.get('tasks_with_repairs',0)}，{v.get('avg_elapsed_s','-')}s, {v.get('tokens','-')}tok)"
+            for k, v in sorted(rounds.items(), key=lambda x: int(x[0]))
+        )
+        block_txt = " → ".join(f"W{w['window']}:{w['passed']}/{w['total']}({w['success_rate']*100:.1f}%)" for w in lc.get("windows", []))
+        lines.append(f"- **{arm}** 轮次: {round_txt}")
+        lines.append(f"  - 窗口序列: {block_txt}")
+        lines.append(f"  - 首末窗口差: {lc.get('window_first_last_delta_pp', 0):+.1f} pp；轮次首末差: {lc.get('round_first_last_delta_pp', 0):+.1f} pp；窗口波动: {lc.get('window_range_pp', 0):.1f} pp")
+    lines += ["", "## 6. 逐任务明细", "",
               "| 臂 | 轮 | 任务 | 类别 | 结果 | 耗时(s) | tokens | 判分说明 |",
               "|---|---:|---|---|---|---:|---:|---|"]
     for r in all_results:
         detail = json.dumps(r.get("judge", {}).get("detail"), ensure_ascii=False, default=str)[:160].replace("|", "/")
         lines.append(f"| {r['arm']} | {r['round']} | {r['task']} | {r['category']} | "
                      f"{'PASS' if r['passed'] else 'FAIL'} | {r['elapsed_s']} | {r.get('tokens')} | {detail} |")
-    lines += ["", "## 6. 说明", "",
+    lines += ["", "## 7. 说明", "",
               "- 任务、初始工具、判分规则、每任务故障计划均由 `benchmarks/phase2/` 冻结版本生成；",
               "- 每任务清空 workspace 后只写入该任务 setup 文件；答案/期望值仅在 runner 进程判分，不放入 workspace；",
               "- 所有实验臂使用同一模型配置与同一组初始 7 工具（calculator/text_stats/sorted_words/text_transform/read_file/write_file/list_files）；",
@@ -453,6 +510,7 @@ def main():
     ap.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "qwen2.5:7b"))
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--max-tokens", type=int, default=1200)
+    ap.add_argument("--window-size", type=int, default=8)
     args = ap.parse_args()
     _configure_model_env(args)
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
@@ -487,6 +545,7 @@ def main():
             "model": args.model, "provider": args.provider, "base_url": args.base_url,
             "temperature": args.temperature, "max_tokens": args.max_tokens,
             "variants": args.variants, "arms": arms, "only": only,
+            "window_size": args.window_size,
             "python": sys.version, "run_id": run_id, "generated_at": datetime.now().isoformat(),
         }
         summary = summarize_phase2(all_results, args.rounds, meta)

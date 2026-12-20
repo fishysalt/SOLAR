@@ -11,11 +11,11 @@ class Phase2BenchmarkTest(unittest.TestCase):
     def test_task_generation_counts_and_unique_ids(self):
         with tempfile.TemporaryDirectory() as d:
             tasks = make_tasks(Path(d), round_idx=1, variants=2)
-        self.assertEqual(len(tasks), 42)
+        self.assertEqual(len(tasks), 58)
         ids = [t["id"] for t in tasks]
         self.assertEqual(len(ids), len(set(ids)))
         cats = {t["category"] for t in tasks}
-        self.assertEqual(cats, {"short_tool", "long_task", "fault_injection", "error_conflict", "mixed_task"})
+        self.assertEqual(cats, {"short_tool", "long_task", "fault_injection", "error_conflict", "mixed_task", "hard_long"})
         for t in tasks:
             self.assertTrue(t["instruction"].strip())
             self.assertIn("judge", t)
@@ -26,8 +26,9 @@ class Phase2BenchmarkTest(unittest.TestCase):
             tasks = make_tasks(ws, 1, 1)
             for t in tasks:
                 prepare_task_workspace(ws, t)
+                expected_files = list((t.get("setup_files") or {}).keys()) + list((t.get("setup_files_b64") or {}).keys())
                 self.assertEqual(sorted(p.name for p in ws.rglob("*") if p.is_file()),
-                                 sorted(t.get("setup_files", {}).keys()))
+                                 sorted(expected_files))
 
     def test_file_and_json_judges(self):
         with tempfile.TemporaryDirectory() as d:
