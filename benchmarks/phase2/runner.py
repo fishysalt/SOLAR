@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import time
 import uuid
@@ -358,9 +359,12 @@ def summarize_phase2(all_results: List[Dict[str, Any]], rounds: int, meta: Dict[
         arm_sum["generated_or_new_tools"] = gen_tools
         summary["arms"][arm] = arm_sum
     # paired transfer gain vs react / baseline over same task ids
-    base_ids = {r["task_id"].split("_r", 1)[1].rsplit("_", 1)[0] for r in all_results}
+    def _task_key(task_id: str) -> str:
+        m = re.search(r"_r\d+_(.+)_[0-9a-f]{6}$", str(task_id))
+        return m.group(1) if m else str(task_id)
+
     def _by_arm_task(arm):
-        return {r["task_id"].split("_r", 1)[1].rsplit("_", 1)[0]: r["passed"] for r in all_results if r["arm"] == arm}
+        return {_task_key(r["task_id"]): r["passed"] for r in all_results if r["arm"] == arm}
     ev = _by_arm_task("evolve")
     comparison = {}
     for other in ("react", "baseline"):
