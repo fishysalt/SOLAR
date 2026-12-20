@@ -105,7 +105,12 @@ def _fallback_actions(error_log: Dict[str, Any], target_agent: str) -> List[Dict
     combined = f"{missing} {msg} {original}".lower()
     actions: List[Dict[str, Any]] = []
 
-    is_write_task = any(k in combined for k in ("write", "写入", "保存文件", "写文件", "保存到", "输出到"))
+    missing_l = (missing or "").lower()
+    # 只有缺失工具名本身确实像文件写/读工具时才走确定性文件兜底；
+    # 避免把 file_checksum / csv_sum 等专用工具错误地替换成 write_file（会静默生成错误工具且验证通过）。
+    name_is_write = bool(missing_l) and any(k in missing_l for k in ("write", "save", "append", "create_file", "output_file"))
+    name_is_read = bool(missing_l) and any(k in missing_l for k in ("read", "cat", "view", "load_file", "open_file"))
+    is_write_task = any(k in combined for k in ("write", "写入", "保存文件", "写文件", "保存到", "输出到")) and (not missing_l or name_is_write)
     if is_write_task:
         tool_name = re.sub(r"[^a-zA-Z0-9_]", "_", missing).lower() if missing else "write_workspace_file"
         if not re.search(r"(write|save|file)", tool_name):
@@ -145,7 +150,7 @@ def run(**kwargs):
                 "test_args": {"file_path": "smoke_write.txt", "content": "ok"},
             }
         )
-    elif any(k in combined for k in ("read", "读取", "secret", "token", "cat ")):
+    elif any(k in combined for k in ("read", "读取", "secret", "token", "cat ")) and (not missing_l or name_is_read):
         tool_name = re.sub(r"[^a-zA-Z0-9_]", "_", missing).lower() if missing else "read_workspace_file"
         if not re.search(r"(read|file|cat|读取)", tool_name):
             tool_name = "read_workspace_file"
