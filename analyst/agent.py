@@ -652,6 +652,14 @@ class AnalystAgent:
             recovery.save_task_checkpoint(self.name, task)
         except Exception:
             pass
+        # 计划图执行（本 Agent 工具级本地计划）；失败/未启用时回退旧状态机
+        try:
+            from shared.plan_graph.integration import maybe_execute_local_plan
+            _plan_result = await maybe_execute_local_plan(self, task)
+            if _plan_result is not None:
+                return _plan_result
+        except Exception as _plan_e:
+            log(self.name, "WARNING", f"计划图执行异常，回退状态机: {_plan_e}")
 
         try:
             while task.iteration_count < task.max_iterations:
@@ -732,6 +740,12 @@ class AnalystAgent:
                 task.skip_heal = bool(extra.get("skip_heal", False)) if isinstance(extra, dict) else False
                 task.async_mode = bool(extra.get("async_mode", False)) if isinstance(extra, dict) else False
                 task.parent_task_id = extra.get("parent_task_id", "") if isinstance(extra, dict) else ""
+                if isinstance(extra, dict):
+                    for _k in ("root_task_id", "plan_graph", "plan_state", "plan_run_id", "plan_version"):
+                        if extra.get(_k) is not None:
+                            setattr(task, _k, extra.get(_k))
+                    if extra.get("plan_graph"):
+                        task._plan_graph_attempted = True
                 if isinstance(extra, dict) and isinstance(extra.get("rag_replan"), dict):
                     task.rag_replan = extra.get("rag_replan")
                 task.subtask_id = row.get("subtask_id") or ""

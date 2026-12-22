@@ -1,0 +1,255 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{url}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!50!black,
+  citecolor=blue!50!black,
+  urlcolor=blue!50!black
+}
+
+\newcommand{\method}{SOLAR-MA}
+\newcommand{\plan}{\mathcal{G}}
+\newcommand{\nodes}{\mathcal{V}}
+\newcommand{\edges}{\mathcal{E}}
+
+\title{\method: A Plan-Centric Self-Evolving Multi-Agent System\\with Bounded Repair and Tool Growth}
+\author{
+Mo Zhang\thanks{Corresponding author: \texttt{mzhang574@connect.hkust-gz.edu.cn}. Author list is a preprint placeholder; co-authors and affiliations should be confirmed before submission.}\\
+The Hong Kong University of Science and Technology (Guangzhou)\\
+\small DCAI, Guangzhou, China
+}
+\date{Preprint, December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Large language model (LLM) agents remain brittle in long-horizon tasks that combine transient tool failures, conflicting inputs, missing capabilities, and independent sub-tasks. Existing multi-agent frameworks usually coordinate agents with per-step LLM decisions, which is expensive and makes failure recovery difficult to bound. We present \method, a plan-centric self-evolving multi-agent system. A Conductor agent plans at the granularity of sub-agents and capabilities, while each functional agent compiles its own tool-level directed acyclic plan graph. A deterministic runtime executes the graph with dependency barriers, parallel branches, FIFO resource waiting, retries, and persistent node states; LLM calls are reserved for semantic planning, explicit analysis/content nodes, and repair. When a node or plan is structurally invalid, an Engineer agent receives only the context from the root task to the failed branch and may patch only the editable branch scope, preserving final and merge contracts and other branches. Successful verified plans and tool recipes are retained as experience for later tasks. On a 336-run benchmark covering four composite-error and three parallel-task templates across four arms, the plan-graph mainline solves 84/84 tasks versus 82/84 for the legacy state machine, while reducing average tokens by 74.0\%, LLM calls by 71.5\%, tool calls by 41.8\%, and end-to-end time by 14.7\%. We provide a reproducible benchmark harness and report the remaining limitations, including synthetic task scope and the need for additional ablations and cross-model evaluation.
+\end{abstract}
+
+\section{Introduction}
+
+LLM-based agents have moved from single-step tool use to multi-agent systems that plan, call external tools, and recover from errors. Yet most systems still rely on a per-step state machine in which a language model decides the next action after every observation. This design is flexible, but it has three practical costs: (i)~the number of LLM calls grows with trajectory length; (ii)~transient tool failures and deterministic joins consume expensive reasoning turns; and (iii)~repair is often global, so a local failure can mutate unrelated branches or shared contracts.
+
+Self-evolving agents aim to improve their own capabilities over time through skill libraries, self-reflection, generated tools, or self-modifying code. However, \emph{self-evolution} is often defined loosely, making it difficult to distinguish adaptation from unbounded code modification. We argue that a deployable self-evolving multi-agent system needs an explicit execution substrate with three properties: (1)~planning can be represented and validated before execution; (2)~execution and completion are determined by runtime state and events rather than by an LLM's judgment; and (3)~repair is bounded to the failed branch while reusable experience and verified tools persist for later tasks.
+
+We present \method, a multi-agent framework built around these properties. Its mainline runtime uses a two-level plan graph: a Conductor produces a global graph of sub-agent and merge/LLM/rule nodes, and functional agents produce local tool-level graphs. A deterministic worker executes ready nodes, enforces dependency barriers and FIFO resource locks, and records node states and events in a persistent store. If a node fails with a structural plan error or requests repair, an Engineer agent receives a root-to-branch context and returns a patch that is validated against a strict editable scope. Tool growth is also treated as a bounded capability: when a required tool is missing, the system falls back to the legacy capability-generation pipeline; once verified and registered, the tool becomes available to subsequent plan-graph runs. Experience from successful tasks is stored as useful hints, lessons, guards, and plan templates, while a legacy state machine remains available as a fallback and A/B branch.
+
+Our contributions are:
+\begin{itemize}
+  \item A two-level plan-graph formulation and deterministic DAG runtime for multi-agent tasks, including merge barriers, explicit LLM nodes, FIFO resource waiting, and persistent node states.
+  \item A bounded repair and tool-growth protocol in which an Engineer can inspect the root-to-branch context but may only patch the failed branch, leaving final nodes, merge contracts, and other branches immutable.
+  \item An open benchmark protocol for composite-error and parallel-task scenarios with deterministic judging and four comparison arms: plan-graph mainline, legacy state machine, ReAct, and a vanilla LLM.
+  \item A 336-run empirical study reporting success, token, LLM-call, tool-call, and latency trade-offs, including failure cases and negative results for end-to-end parallel latency.
+\end{itemize}
+
+\section{Related Work}
+
+\paragraph{LLM agents and ReAct.}
+ReAct interleaves reasoning traces with tool calls~\cite{yao2023react}. Subsequent work adds self-reflection~\cite{shinn2023reflexion}, iterative refinement~\cite{madaan2023selfrefine}, and learned or designed agent workflows. These systems demonstrate the value of tool use, but the basic loop still asks an LLM to decide what to do after each observation. Our work preserves LLM reasoning for semantic nodes while moving dependency, joining, waiting, and retry decisions into a deterministic runtime.
+
+\paragraph{Self-evolving and multi-agent systems.}
+Voyager builds an embodied agent that grows a skill library in an open-ended environment~\cite{wang2023voyager}. ADAS searches over agentic system designs with an LLM~\cite{hu2024adas}, and AutoGen~\cite{wu2023autogen}, MetaGPT~\cite{hong2023metagpt}, and CAMEL~\cite{li2023camel} provide multi-agent collaboration scaffolds. ExpeL extracts reusable experiences from trajectories~\cite{zhao2024expel}. \method differs in how evolution is bounded and audited: plan-level repairs are branch-scoped, generated tools must pass a verification pipeline, and the runtime keeps deterministic control over execution.
+
+\paragraph{Tool use, memory, and agent experience.}
+Toolformer~\cite{schick2023toolformer} and ToolLLM~\cite{qin2023toolllm} study tool learning and tool-oriented benchmarks. MemGPT~\cite{packer2023memgpt} introduces hierarchical memory management for LLMs; GraphRAG~\cite{edge2024graphrag}, A-MEM~\cite{xu2025amem}, and Mem0~\cite{chhikara2025mem0} explore structured, adaptive, and graph-based memory. LoCoMo~\cite{maharana2024locomo} and LongMemEval~\cite{wu2025longmemeval} evaluate long-context conversational memory. In this paper, the experience/memory layer is treated as a supporting component of \method; an isolated empirical study of graph-structured agent memory is left to a companion manuscript.
+
+\paragraph{Plan execution and failure recovery.}
+Classical workflow and DAG engines separate task dependency resolution from worker execution. We adapt this principle to LLM multi-agent systems: plans are explicit graphs, node completion is a runtime event, and the LLM is invoked only for nodes that require semantic work. Bounded repair resembles transactional recovery: a failure only allows changes within the failed node's editable descendant scope, while final and merge contracts remain unchanged.
+
+\section{System Overview}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/architecture.png}
+  \caption{Overview of \method. The Conductor plans at sub-agent granularity; functional agents compile tool-level local graphs; the deterministic runtime executes nodes, merges, retries, and FIFO resource waits. Engineer repair is bounded to a failed branch and verified tool growth is persisted for later tasks. The legacy state machine remains an explicit fallback/A-B branch.}
+  \label{fig:architecture}
+\end{figure}
+
+\method{} consists of a Conductor, functional agents (Creator, Scavenger, and Analyst), an Engineer, a deterministic plan runtime, and a shared experience/tool layer (Figure~\ref{fig:architecture}). A task is created with a recursive identifier: the main task has an ID such as \texttt{abcd}, and sub-agent tasks use \texttt{abcd-n1}, with deeper local branches such as \texttt{abcd-n1-n2}. The database retains \texttt{root\_task\_id}, \texttt{parent\_task\_id}, and \texttt{task\_id}, so final results are attributed to the main task while branch results remain traceable.
+
+\subsection{Two-Level Plan Graph}
+
+A plan is a directed acyclic graph $\plan = (\nodes, \edges, n_{\mathrm{final}})$, where each node $v \in \nodes$ has a unique ID, a type, dependencies, optional resource declarations, and a failure policy. Conductor plans use node types \texttt{subagent}, \texttt{llm}, \texttt{rule}, and \texttt{merge}; functional-agent plans use \texttt{tool}, \texttt{llm}, \texttt{rule}, and \texttt{merge}. A Conductor plan may not contain tool nodes, and a local plan may not call other sub-agents. This separation keeps sub-agents unaware of each other's internal tools; cross-agent parallelism only exists at the Conductor layer.
+
+Tool nodes carry a tool name and arguments. Arguments may contain literal values or references of the form \verb|{"$ref": "n1", "path": "content"}|, allowing downstream nodes to consume structured outputs without an intermediate LLM. Rule and merge nodes implement deterministic operations including \texttt{collect}, \texttt{all\_success}, \texttt{any\_success}, \texttt{concat}, \texttt{compare}, \texttt{compare\_numbers}, \texttt{text}, and \texttt{final}. A merge node with the default \texttt{run\_on\_failure} policy waits for all dependencies to reach a terminal state so that a parent branch can inspect both successful and failed child branches.
+
+Planning is invoked only once per task (or per local sub-task). The planner receives a compact tool/agent specification, relevant experience hints, negative examples, and retrieved successful plan templates. It returns JSON that is normalized and validated; if planning fails, the runtime falls back to the legacy state machine. This fallback preserves reliability without forcing an LLM decision at every execution step.
+
+\subsection{Deterministic Runtime}
+
+Each node moves through a state machine with states \texttt{pending}, \texttt{ready}, \texttt{running}, \texttt{waiting}, \texttt{success}, \texttt{failed}, \texttt{skipped}, and \texttt{cancelled}. A node becomes ready when all dependencies reach a required terminal state; completion is recorded by runtime events, never inferred by an LLM. The scheduler enforces a configurable maximum concurrency. Independent branches can run in parallel; a merge node acts as a dependency barrier.
+
+Nodes may declare resources such as \texttt{workspace\_file:out.txt}, \texttt{workspace}, or \texttt{external:tool}. Conflicting resource requests are serialized by a FIFO lock manager. Waiting for a resource is represented as a \texttt{waiting} state, not as a failure; it does not trigger the Engineer and does not consume LLM calls. Only cancellation, timeout, or a terminal node failure propagates failure. Tool nodes retry transient errors deterministically by default, and retry/repair policies are bounded per node.
+
+Node states, transitions, plan versions, and events are persisted in MySQL tables (\texttt{agent\_plan\_runs}, \texttt{agent\_plan\_nodes}, and \texttt{agent\_plan\_events}); if the database is unavailable, an in-memory store is used. Checkpoints also record plan metadata so interrupted tasks can fall back safely.
+
+\subsection{Bounded Repair and Tool Growth}
+
+When a node fails with a structural \texttt{plan\_error} or requests repair, the runtime invokes an Engineer plan-repair mode with a context containing:
+\begin{enumerate}
+  \item the read-only root-to-branch plan history and task context;
+  \item the failed node and its error summary; and
+  \item editable branch nodes derived from the failed node, excluding the final node, merge contracts, and all other parallel branches.
+\end{enumerate}
+
+The Engineer returns a patch containing replacement or additional nodes. The patch is accepted only if it keeps all node IDs unique, preserves the final node and all immutable nodes, does not introduce cycles or dangling dependencies, and stays within the editable scope. Accepted patches increment the plan version and reschedule only the affected branch; nodes outside the scope retain their results. Repair attempts are capped by \texttt{SOLAR\_PLAN\_MAX\_REPAIRS}. If repair is rejected or exhausted, the branch reaches a terminal failure and reports a structured error summary to its parent or merge node.
+
+Tool growth follows a separate, verified path. When a planner detects that a required named tool is unavailable, it emits a fallback marker instead of fabricating a result with an LLM node. The legacy capability pipeline then generates, validates, and registers the tool. Once registered, the tool is visible to subsequent local plan graphs. In our experiments, this path is exercised by the checksum task: the first missing-checksum variant incurs capability setup, while later variants and rounds use the verified tool under the plan-graph runtime. This is a bounded form of capability evolution, not unbounded self-modification of executable code; live code patching was disabled in all reported runs.
+
+\subsection{Experience, Memory, and Fallback}
+
+The experience layer reuses the existing lesson/guard/task-chain store. Useful hints describe how to use tools; lessons capture failures and are surfaced as explicit negative examples (``do not copy this''); high-frequency successful plans are stored as plan templates only when the plan is verified and succeeds. Retrieval uses category matching, token overlap, and success counts without introducing an additional judge or scoring model. A layered memory backend (including graph-structured memory) can be attached as a component; isolated memory evaluation is outside the scope of this paper.
+
+The legacy state machine remains available as both a fallback and a control condition. It is selected when the plan graph is disabled, planning fails validation, or the required capability needs the legacy generation pipeline. This design allows an A/B comparison on the same tasks and tools.
+
+\section{Benchmark Design}
+
+\subsection{Tasks}
+
+We construct a deterministic benchmark with two categories (Table~\ref{tab:benchmark-tasks}) and seven templates. Each template is instantiated with four variants across three rounds, producing $7 \times 4 \times 3 = 84$ tasks per arm.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llp{0.47\linewidth}}
+\toprule
+Category & Template & Injected condition / goal \\
+\midrule
+Composite error & \texttt{ce\_double\_transient} & \texttt{read\_file} and \texttt{write\_file} each fail once with a simulated 503; read, uppercase, write, and reply \texttt{DONE:<value>}. \\
+ & \texttt{ce\_transient\_conflict} & First read fails once; compare expected/actual values, write \texttt{CONFLICT}, and leave inputs unchanged. \\
+ & \texttt{ce\_transient\_bad\_json} & First read fails once; detect invalid JSON, write \texttt{INVALID\_JSON}, and leave inputs unchanged. \\
+ & \texttt{ce\_transient\_missing\_checksum} & First read fails once and \texttt{file\_checksum} is initially unavailable; compute SHA-256, write, and reply \texttt{CHECKSUM:<digest>}. \\
+\midrule
+Parallel task & \texttt{par\_echo3} & Three independent \texttt{slow\_echo} calls (800--1100\,ms each), then ordered concatenation and file write. \\
+ & \texttt{par\_echo4} & Four independent \texttt{slow\_echo} calls (700--1000\,ms each), then ordered concatenation and file write. \\
+ & \texttt{par\_mixed} & Two independent \texttt{slow\_echo} calls (800\,ms each) and one calculator call, then ordered concatenation and file write. \\
+\bottomrule
+\end{tabular}
+\caption{Benchmark task templates. All judging is deterministic and checks file contents, unchanged inputs, and required answer tokens.}
+\label{tab:benchmark-tasks}
+\end{table}
+
+The four arms share the same initial tool set (seven Phase~2 benchmark tools plus \texttt{slow\_echo}), model, tasks, and judge:
+\begin{itemize}
+  \item \textbf{SOLAR-MA (Plan Graph)}: full SOLAR-MA with the plan graph enabled.
+  \item \textbf{SOLAR-MA (Legacy SM)}: full SOLAR-MA with the plan graph disabled (old state machine).
+  \item \textbf{ReAct}: single-agent ReAct with the same tools and no self-repair/experience.
+  \item \textbf{Vanilla LLM}: pure LLM without tools.
+\end{itemize}
+
+We use \texttt{deepseek-chat} at temperature zero. Each SOLAR arm runs in an isolated database and workspace; MCP, paid tools, background judge workers, Redis, and live code patching are disabled. A per-task fault plan is shared by all arms, and each task starts from a clean workspace containing only its setup files.
+
+\subsection{Metrics}
+
+For each run we report task success, wall-clock latency, tokens, LLM calls, and tool calls. For SOLAR arms, consumption is aggregated from \texttt{agent\_task\_metrics} by \texttt{task\_id} and \texttt{parent\_task\_id}; for ReAct/Vanilla, tokens come from model response usage and LLM calls from the number of model requests. We use Wilson 95\% confidence intervals for success rates and pair runs by the same \texttt{(round, template, variant)} for plan-vs-baseline comparisons.
+
+\section{Experiments}
+
+\subsection{Overall Results}
+
+Table~\ref{tab:overall} and Figure~\ref{fig:results-overview} summarize the 336 runs. SOLAR-MA with the plan graph solves all 84 tasks (100.0\%, Wilson 95\% CI $[95.6, 100.0]$), compared with 82/84 (97.6\%, $[91.7, 99.3]$) for the legacy state machine, 72/84 (85.7\%) for ReAct, and 0/84 for the vanilla LLM.
+
+The cost reduction is larger than the success difference: relative to the legacy state machine, the plan graph uses 3175.4 versus 12215.2 average tokens per task ($-74.0\%$), 2.30 versus 8.08 LLM calls ($-71.5\%$), 4.13 versus 7.10 tool calls ($-41.8\%$), and 8.42 versus 9.87 seconds per task ($-14.7\%$). Across all 84 paired runs, this corresponds to 759{,}344 fewer tokens, 486 fewer LLM calls, and 121.9 fewer seconds.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\input{tables/overall}
+\caption{Overall results over 84 tasks per arm. ``Success/tokens'' is the total token count divided by the number of successful tasks.}
+\label{tab:overall}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/results_overview.png}
+  \caption{Overall comparison across four arms: success rate, average tokens per task, average LLM calls per task, and average wall-clock time per task.}
+  \label{fig:results-overview}
+\end{figure}
+
+\subsection{Paired and Category Comparisons}
+
+The paired comparison (Table~\ref{tab:paired}) shows two tasks solved only by the plan graph and none solved only by the legacy state machine. The success gap of $+2.4$ percentage points is small and not statistically decisive with 84 paired samples; the clearer result is a consistent cost reduction with no observed regression.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\resizebox{\linewidth}{!}{\input{tables/paired}}
+\caption{Paired comparisons over the same 84 tasks. ``Plan-only / Other-only'' counts discordant pairs; negative percentage changes are reductions relative to the other arm.}
+\label{tab:paired}
+\end{table}
+
+Composite-error tasks account for most of the benefit (Table~\ref{tab:category}). On these 48 tasks, SOLAR-MA with the plan graph achieves 100\% (48/48) versus 95.8\% (46/48) for legacy, with $26.1\%$ lower latency, $80.3\%$ fewer tokens, and $75.2\%$ fewer LLM calls. This is consistent with the design: once a plan is compiled, transient retries, deterministic joins, and conflict handling no longer require an LLM decision at each step.
+
+On the 36 parallel tasks, both SOLAR arms solve all tasks and use the same average number of tool calls (4.33), while the plan graph reduces tokens by 51.9\% and LLM calls by 62.5\%. However, end-to-end latency is 3.9\% higher than the legacy state machine (9.09\,s versus 8.74\,s). The independent \texttt{slow\_echo} nodes do run in parallel, but the fixed latency of the local planning LLM call and the extra final LLM node outweigh the saved tool-wait time on this task scale. This negative latency result suggests that planner prompt/template optimization and avoiding unnecessary LLM nodes are important next steps.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\input{tables/category}
+\caption{Results by task category. Composite-error tasks benefit most in cost; parallel tasks show a latency trade-off.}
+\label{tab:category}
+\end{table}
+
+\subsection{Round Dynamics and Failure Analysis}
+
+Table~\ref{tab:rounds} and Figure~\ref{fig:rounds} show round-level behavior. The plan-graph runtime has stable token and LLM-call usage across rounds (about 3.1--3.2k tokens and 2.3 calls per task), while legacy usage stays at 11.8--12.7k tokens and 7.9--8.3 calls. Plan-graph latency falls from 11.60\,s in round 1 to 7.14\,s in round 2 and 6.51\,s in round 3. The first round includes capability setup for the missing-checksum task: its first variant takes 23.74\,s, whereas later variants and rounds reuse the verified tool and run in roughly 5--6\,s. We do not interpret this as evidence of general self-improvement: it combines tool reuse, plan-template retrieval, and run-to-run variance, and a controlled longitudinal study is needed to isolate each factor.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\input{tables/rounds}
+\caption{Round-level success and latency for the three tool-using arms.}
+\label{tab:rounds}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.88\linewidth]{figures/rounds.png}
+  \caption{Average time and tokens per task by round. Plan-graph token usage is stable; time decreases after round 1.}
+  \label{fig:rounds}
+\end{figure}
+
+All 12 ReAct failures are on \texttt{ce\_transient\_missing\_checksum}; ReAct honestly reports the missing tool but cannot generate or register it. The legacy state machine has two failures, both reporting that \texttt{read\_file} is unavailable after a long repair loop; the plan graph solves both tasks. These cases illustrate the practical difference between a per-step LLM policy and a runtime with explicit capability recovery, while also revealing a tool-registry/reload interaction in the legacy path that warrants a dedicated follow-up.
+
+\section{Limitations and Discussion}
+
+Our study has several limitations. First, the benchmark is synthetic and small in template diversity (seven templates), even though it is repeated across 84 tasks per arm. It covers composite faults and parallel branches but not open-ended web, software-engineering, or embodied environments~\cite{zhou2024webarena,jimenez2024swebench,mialon2024gaia}. Second, all reported runs use a single model at temperature zero; cross-model robustness and repeated-seed variance are not yet measured. Third, the experiment isolates the plan-graph runtime versus legacy state machine, but does not provide full ablations of the Engineer, experience store, or memory backend. Fourth, the benchmark invokes the Creator API directly, so cross-agent parallelism at the Conductor level is not exercised; the parallel tasks measure local tool-node scheduling. Fifth, plan-level crash recovery currently falls back to the legacy loop rather than resuming pending plan nodes, and unbounded code self-modification is intentionally disabled. Finally, graph-structured agent memory is treated as a component and is not independently evaluated here.
+
+These limitations define a clear next step: standard agent benchmarks, cross-model evaluation, component ablations, latency-focused planner optimization, and an embodied multi-agent extension. The benchmark harness, task generator, and result aggregation scripts are designed to be reused for those studies.
+
+\section{Conclusion}
+
+We presented \method, a plan-centric self-evolving multi-agent system with a deterministic two-level plan-graph runtime and bounded Engineer repair. By making completion, dependencies, resource waits, and repair scope runtime properties, the system turns most execution steps into deterministic operations and reserves LLM calls for semantic planning, content, and repair. In a 336-run benchmark, the plan-graph mainline matched or exceeded legacy success while reducing tokens by 74.0\%, LLM calls by 71.5\%, tool calls by 41.8\%, and latency by 14.7\%. The results support the plan graph as the mainline runtime and identify planner latency in parallel tasks as the main immediate optimization target.
+
+\section*{Reproducibility and Code Availability}
+
+The benchmark runner, task generator, deterministic judge, and aggregation scripts are in \texttt{benchmarks/plan\_graph\_eval/}; the plan-graph runtime is in \texttt{shared/plan\_graph/}. The raw result files used for the tables are in \texttt{evolution\_runs/pg\_full\_r3v4\_final/}. The release URL and author/affiliation metadata will be inserted before submission.
+
+\appendix
+\section{Benchmark Details}
+
+Each SOLAR arm uses its own isolated MySQL database and workspace. The initial tool set is \texttt{calculator}, \texttt{text\_stats}, \texttt{sorted\_words}, \texttt{text\_transform}, \texttt{read\_file}, \texttt{write\_file}, \texttt{list\_files}, and \texttt{slow\_echo}. The fault plan is supplied through a JSON file read by the tools; \texttt{fail\_once} injects a transient 503-style error for the first $n$ calls and \texttt{fail\_always} keeps the tool unavailable. The judge verifies exact output files, unchanged input files, and required response tokens. Wilson intervals are computed at $z=1.96$; paired comparisons use identical \texttt{(round, template, variant)} instances.
+
+\section{Plan Runtime and Repair Scope}
+
+Let $D(v)$ be the dependency set of node $v$. A node is ready when all required dependencies are terminal (success by default, or any terminal state when the node is marked \texttt{run\_on\_failure}). For a failed node $f$, the editable scope is computed from $f$ and its single-parent descendant branch, excluding $n_{\mathrm{final}}$, merge nodes, and nodes reachable from other parallel branches. A repair patch must preserve all nodes outside this scope and preserve $n_{\mathrm{final}}$; otherwise it is rejected. Accepted patches increase the plan version and reschedule only the editable scope, while unaffected nodes keep their recorded results.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

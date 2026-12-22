@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+os.environ.setdefault("SOLAR_PLAN_GRAPH_ENABLED", "0")
+
 TEST_DB = os.getenv("SOLAR_TEST_AGENT_CREATE_DB", "solar_agent_create_unit")
 os.environ["SOLAR_MYSQL_DB"] = TEST_DB
 os.environ["SOLAR_DISABLE_REDIS"] = "1"

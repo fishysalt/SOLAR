@@ -18,6 +18,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# 本模块测试旧状态机的异步通信/恢复机制，显式走 legacy 支线。
+os.environ.setdefault("SOLAR_PLAN_GRAPH_ENABLED", "0")
+
 TEST_DB = os.getenv("SOLAR_TEST_ASYNC_DB", "solar_async_unit")
 os.environ["SOLAR_MYSQL_DB"] = TEST_DB
 os.environ["SOLAR_DISABLE_REDIS"] = "1"

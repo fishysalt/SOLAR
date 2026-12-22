@@ -26,6 +26,9 @@
 - `baseline`：SOLAR NoEvo（多 Agent/状态机，关闭自愈与经验进化）；
 - `evolve`：SOLAR Full（开启 Engineer 自愈 + 工具/经验固化）。
 
+> 计划图运行时：现在为默认主线（Conductor 子 Agent 粒度 + Agent 工具粒度）；
+> 追加 `--legacy` 可把 SOLAR 两臂切回旧状态机支线做 A/B 对照，不改变模型、任务与判分。
+
 所有实验臂使用同一模型配置（默认本地 `qwen2.5:7b`，可切换 `qwen3:8b` 或 API 模型）、同一组初始工具、同一任务与判分器。
 
 ## 3. 初始工具与故障注入

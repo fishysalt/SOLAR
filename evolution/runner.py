@@ -804,7 +804,12 @@ def main():
     ap.add_argument("--list-tasks", action="store_true", help="只打印任务集统计与任务 id，不执行评测")
     ap.add_argument("--run-id", default=None)
     ap.add_argument("--repair-wait", type=float, default=150.0)
+    ap.add_argument("--plan-graph", action="store_true",
+                    help="保留兼容参数：计划图已是默认主线")
+    ap.add_argument("--legacy", action="store_true",
+                    help="切回旧状态机支线用于对比；不改变模型/任务/判分")
     args = ap.parse_args()
+    os.environ["SOLAR_PLAN_GRAPH_ENABLED"] = "0" if args.legacy else "1"
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
     only = [x.strip() for x in args.only.split(",") if x.strip()] or None
     if args.list_tasks:

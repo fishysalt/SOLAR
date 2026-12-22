@@ -511,8 +511,13 @@ def main():
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--max-tokens", type=int, default=1200)
     ap.add_argument("--window-size", type=int, default=8)
+    ap.add_argument("--plan-graph", action="store_true",
+                    help="保留兼容参数：计划图已是默认主线")
+    ap.add_argument("--legacy", action="store_true",
+                    help="切回旧状态机支线（SOLAR 两臂）用于对比；不改变模型/任务/判分")
     args = ap.parse_args()
     _configure_model_env(args)
+    os.environ["SOLAR_PLAN_GRAPH_ENABLED"] = "0" if args.legacy else "1"
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
     only = [x.strip() for x in args.only.split(",") if x.strip()] or None
     run_id = args.run_id or datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -546,6 +551,7 @@ def main():
             "temperature": args.temperature, "max_tokens": args.max_tokens,
             "variants": args.variants, "arms": arms, "only": only,
             "window_size": args.window_size,
+            "plan_graph": not bool(getattr(args, "legacy", False)),
             "python": sys.version, "run_id": run_id, "generated_at": datetime.now().isoformat(),
         }
         summary = summarize_phase2(all_results, args.rounds, meta)

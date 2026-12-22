@@ -371,6 +371,61 @@ class EngineerAgent:
         )
         return obj
 
+    async def _repair_plan_graph(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Plan-repair mode: Engineer reads root→failed-branch context and returns
+        a bounded patch for the failed branch only.  It must not modify final/
+        merge contract nodes or other parallel branches.
+        """
+        plan_ctx = payload.get("plan_context") or (payload.get("context") or {}).get("plan_context") or {}
+        if not isinstance(plan_ctx, dict):
+            return {"status": "failed", "terminal_failed": True, "error": "缺少 plan_context"}
+        editable = list(plan_ctx.get("editable_node_ids") or [])
+        final_node = str(plan_ctx.get("final_node") or "")
+        immutable = list(plan_ctx.get("immutable_node_ids") or [])
+        system_prompt = """你是 SOLAR Engineer 的计划图修复器。
+你收到了从主任务创建到当前失败分支节点的计划上下文。你只能修复失败分支线内部：
+- 允许修改/替换 editable_node_ids 中的节点，或在该分支线内新增节点；
+- 严禁修改 immutable_node_ids、final_node 以及任何合并/最终输出契约；
+- 新增节点可以依赖上游只读节点、分支内节点或新增节点，但不能依赖其他并行分支；
+- 不得删除节点、不得改 final_node，不能产生依赖环。
+
+只输出严格 JSON，不要 markdown，不要解释：
+成功时输出：{"action":"patch","description":"修复说明","nodes":[{...完整节点定义，字段与计划节点一致...}]}
+无法修复时输出：{"action":"fail","reason":"..."}
+节点字段：id,type,title,agent,tool,operation,instruction,args,depends_on,resources,run_on_failure,on_failure,retry
+节点类型只允许原计划中允许的类型（子 Agent 线只能是 subagent/llm/rule/merge；工具线只能是 tool/llm/rule/merge）。"""
+        user_prompt = (
+            "【计划修复上下文（JSON）】\n"
+            + json.dumps(plan_ctx, ensure_ascii=False, default=str)[:9000]
+            + f"\n\n【边界提醒】可修改节点: {editable}\n不可修改节点: {immutable}\n最终节点必须保持: {final_node}\n"
+            + "请只输出修复 JSON。"
+        )
+        try:
+            obj = await self._heal_llm_json(system_prompt, user_prompt)
+        except Exception as e:
+            return {"status": "failed", "terminal_failed": True, "error": f"计划修复 LLM 调用失败: {e}"}
+        if not isinstance(obj, dict):
+            return {"status": "failed", "terminal_failed": True, "error": "计划修复未返回合法 JSON"}
+        action = str(obj.get("action") or "").strip().lower()
+        if action in ("fail", "no_patch", "reject") or not obj.get("nodes"):
+            return {"status": "failed", "terminal_failed": True,
+                    "error": str(obj.get("reason") or "Engineer 无法生成计划修复")}
+        nodes = obj.get("nodes")
+        if not isinstance(nodes, list) or not nodes:
+            return {"status": "failed", "terminal_failed": True, "error": "计划修复缺少 nodes"}
+        patch = {
+            "nodes": nodes,
+            "description": str(obj.get("description") or "Engineer 局部计划修复")[:500],
+            "final_node": final_node,
+        }
+        return {
+            "status": "success",
+            "message": "计划修复方案已生成（仅限失败分支）",
+            "plan_patch": patch,
+            "task_id": str(payload.get("task_id") or ""),
+            "repaired": True,
+        }
+
     def _parse_json_obj(self, content: str) -> Optional[Dict[str, Any]]:
         from shared.llm_json import extract_json_dict
         return extract_json_dict(content)
@@ -545,6 +600,15 @@ class EngineerAgent:
             recovery.save_task_checkpoint("engineer", task)
         except Exception:
             pass
+        # 计划图执行：仅普通 Engineer 任务；自愈任务保留专用状态机
+        if not getattr(task, "heal_context", None) and not getattr(task, "skip_heal", False):
+            try:
+                from shared.plan_graph.integration import maybe_execute_local_plan
+                _plan_result = await maybe_execute_local_plan(self, task)
+                if _plan_result is not None:
+                    return _plan_result
+            except Exception as _plan_e:
+                log(self.name, "WARNING", f"计划图执行异常，回退状态机: {_plan_e}")
         try:
             while task.iteration_count < task.max_iterations:
                 task.iteration_count += 1
@@ -806,6 +870,8 @@ class EngineerAgent:
         from shared.selfheal import states as heal_states
         from shared.selfheal.constants import SELFHEAL_GUIDE, STATE_FOR_ERROR, ERROR_UNKNOWN, MAX_ATTEMPTS
         payload = payload if isinstance(payload, dict) else {}
+        if str(payload.get("mode") or "").strip().lower() in ("plan_repair", "plan_patch"):
+            return await self._repair_plan_graph(payload)
         repair_id = str(payload.get("repair_id") or f"repair_{uuid.uuid4().hex[:12]}")
         task_id = str(payload.get("task_id") or payload.get("context", {}).get("task_id") or f"heal_{repair_id}")
         source = str(payload.get("source_agent") or payload.get("context", {}).get("source_agent") or "")
@@ -969,6 +1035,12 @@ class EngineerAgent:
                 task.skip_heal = bool(extra.get("skip_heal", False)) if isinstance(extra, dict) else False
                 task.async_mode = bool(extra.get("async_mode", False)) if isinstance(extra, dict) else False
                 task.parent_task_id = extra.get("parent_task_id", "") if isinstance(extra, dict) else ""
+                if isinstance(extra, dict):
+                    for _k in ("root_task_id", "plan_graph", "plan_state", "plan_run_id", "plan_version"):
+                        if extra.get(_k) is not None:
+                            setattr(task, _k, extra.get(_k))
+                    if extra.get("plan_graph"):
+                        task._plan_graph_attempted = True
                 if isinstance(extra, dict) and isinstance(extra.get("rag_replan"), dict):
                     task.rag_replan = extra.get("rag_replan")
                 with self._task_lock:

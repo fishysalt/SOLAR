@@ -691,9 +691,9 @@ def _format_experience_block(row: Dict[str, Any], max_len: int = 480) -> str:
     if hint:
         text = f"[{row.get('category')}][usage_hint] {hint}"
         if int(row.get("is_error") or 0):
-            text += "（反面提示）"
+            text += "（反面提示：千万不要照搬）"
         return text[:max_len]
-    label = "反面经验" if int(row.get("is_error") or 0) else "成功经验"
+    label = "反面经验（千万不要照搬）" if int(row.get("is_error") or 0) else "成功经验"
     try:
         events = json.loads(row.get("events_json") or "[]")
     except Exception:

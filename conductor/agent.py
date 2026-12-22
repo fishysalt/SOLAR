@@ -714,6 +714,14 @@ class ConductorAgent:
             recovery.save_task_checkpoint(self.name, task)
         except Exception:
             pass
+        # 计划图执行（Conductor 子 Agent 粒度全局计划）；未启用/规划失败时回退旧状态机
+        try:
+            from shared.plan_graph.integration import maybe_execute_conductor_plan
+            _plan_result = await maybe_execute_conductor_plan(self, task)
+            if _plan_result is not None:
+                return _plan_result
+        except Exception as _plan_e:
+            log_with_timestamp(self.name, "WARNING", f"计划图执行异常，回退状态机: {_plan_e}")
 
         try:
             while task.iteration_count < task.max_iterations:
@@ -1519,6 +1527,12 @@ class ConductorAgent:
                 task.final_result = row.get("final_result") or None
                 extra = r.get("extra") or {}
                 task.pending_call = extra.get("pending_call") if isinstance(extra, dict) else None
+                if isinstance(extra, dict):
+                    for _k in ("root_task_id", "plan_graph", "plan_state", "plan_run_id", "plan_version"):
+                        if extra.get(_k) is not None:
+                            setattr(task, _k, extra.get(_k))
+                    if extra.get("plan_graph"):
+                        task._plan_graph_attempted = True
                 with self._task_lock:
                     self._tasks[task_id] = task
                     uid = task.user_id
